@@ -50,7 +50,8 @@ in
 
   # What CI publishes to ghcr.io/<owner>/<repo>/nix-cache. GHCR cannot be a substituter on
   # its own, so nixcache-proxy answers narinfos from the cache index and streams the NAR
-  # blobs on localhost; the package is public, so the proxy pulls anonymously.
+  # blobs on localhost. The package is public, so the proxy needs no credentials: the cache
+  # holds nothing but rebuildable store paths signed with `cachePublicKey`.
   services.nixcache-proxy = lib.mkIf cacheEnabled {
     enable = true;
     repo = "c10udburst/x2-nixos";

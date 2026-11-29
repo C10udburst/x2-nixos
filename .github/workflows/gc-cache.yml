@@ -1,12 +1,12 @@
 name: Garbage Collect Cache
 
-# Prunes ghcr.io/<repo>/nix-cache: everything outside the closure of the current outputs
-# and older than the retention window. Runs after each cache push, or on demand.
+# Prunes ghcr.io/<repo>/nix-cache: everything outside the closure of the current outputs and
+# older than the retention window. Weekly rather than after every build — it builds the whole
+# closure to learn what is live, which is not something to pay for on each push.
 
 on:
-  workflow_run:
-    workflows: ["Build and Cache Hosts"]
-    types: [completed]
+  schedule:
+    - cron: "17 6 * * 1"
   workflow_dispatch:
     inputs:
       retention_days:
@@ -26,12 +26,15 @@ concurrency:
   group: gc-cache
   cancel-in-progress: false
 
+env:
+  RETENTION_DAYS: ${{ inputs.retention_days || '30' }}
+  DRY_RUN: ${{ inputs.dry_run || 'false' }}
+
 jobs:
   gc:
     name: Garbage Collect Cache
     runs-on: ubuntu-latest
-    timeout-minutes: 120
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    timeout-minutes: 240
 
     steps:
       - name: Checkout repository
@@ -55,33 +58,58 @@ jobs:
           extra-conf: |
             max-jobs = 1
             cores = 2
-            extra-substituters = https://comfyui.cachix.org https://nix-community.cachix.org https://cache.nixos-cuda.org https://numtide.cachix.org https://nix-amd-ai.cachix.org
-            extra-trusted-public-keys = comfyui.cachix.org-1:33mf9VzoIjzVbp0zwj+fT51HG0y31ZTK3nzYZAX0rec= nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs= cache.nixos-cuda.org:74DUi4Ye579gUqzH4ziL9IyiJBlDpMRn9MBN8oNan9M= numtide.cachix.org-1:psk1bDfU1UhVfiVNyPCxyhR+FtmpNkamWT0DwIK+jic= nix-amd-ai.cachix.org-1:F4OU4vw/lV2oiG6SBHZ+nqjl4EFJuqI4X9A7pvaBmhQ=
 
-      - name: Log in to GHCR
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      # The cache is signed with NIX_SIGNING_KEY; without the key the daemon would reject
+      # every path the host pushed and this job would rebuild instead of prune.
+      - name: Setup signing key
+        run: |
+          if [[ -z "${{ secrets.NIX_SIGNING_KEY }}" ]]; then
+            echo "::error::NIX_SIGNING_KEY is not set"; exit 1
+          fi
+          echo "${{ secrets.NIX_SIGNING_KEY }}" > "$RUNNER_TEMP/signing-key"
+          chmod 600 "$RUNNER_TEMP/signing-key"
+          echo "NIXCACHE_SIGNING_KEY_FILE=$RUNNER_TEMP/signing-key" >> "$GITHUB_ENV"
+
+      - name: Resolve cache builder
+        run: |
+          REPO=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          SRC=$(nix eval --raw --impure --expr '(builtins.getFlake (toString ./.)).inputs.nixcache-oci.outPath')
+          {
+            echo "NIXCACHE_REPO=$REPO"
+            echo "NIXCACHE_IMAGE=ghcr.io/$REPO/nix-cache"
+            echo "NIXCACHE_SRC=$SRC"
+          } >> "$GITHUB_ENV"
+
+      # Same wiring as the build job: without it the closure below is recompiled instead of
+      # substituted, and a prune job becomes the expensive one.
+      - name: Serve the cache locally and wire up nix-daemon
+        run: |
+          chmod +x .github/ci/nix-cache.sh
+          .github/ci/nix-cache.sh proxy
+          .github/ci/nix-cache.sh configure
+          .github/ci/nix-cache.sh preseed
 
       - name: Run garbage collection
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RETENTION_DAYS: ${{ inputs.retention_days || '30' }}
-          DRY_RUN: ${{ inputs.dry_run || 'false' }}
         run: |
           set -euo pipefail
-          REPO=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
-          export NIXCACHE_REPO="$REPO"
-          export NIXCACHE_IMAGE="ghcr.io/${NIXCACHE_REPO}/nix-cache"
-
-          NIXCACHE_SRC=$(nix eval --raw --impure --expr '(builtins.getFlake (toString ./.)).inputs.nixcache-oci.outPath')
           source "${NIXCACHE_SRC}/lib/cache-builder.sh"
 
           CUTOFF=$(date -u -d "${RETENTION_DAYS} days ago" +%Y-%m-%dT%H:%M:%SZ)
           echo ">>> Retention: ${RETENTION_DAYS} days (cutoff: ${CUTOFF})"
           echo ">>> Dry run: ${DRY_RUN}"
 
-          # Root the GC on exactly what build-and-cache.yml publishes, so live entries
-          # are never dropped while a rebuild is in flight.
+          # Root the GC on exactly what push_local.sh and build-and-cache.yml publish, so
+          # live entries are never dropped underneath a running system.
+          # SELF_PROXY_PID is read by the library's stop_self_substituter.
+          # shellcheck disable=SC2034
+          start_self_substituter() {
+            SELF_PROXY_PID=$(cat "${RUNNER_TEMP}/nixcache-proxy.pid" 2>/dev/null || true)
+            info "reusing cache proxy on 127.0.0.1:${NIXCACHE_PROXY_PORT:-37515}"
+          }
           start_self_substituter
+
           mapfile -t paths_array <<< "$(build_outputs \
             ".#nixosConfigurations.evo-x2.config.system.build.toplevel" \
             ".#packages.x86_64-linux.switcher" \
@@ -89,7 +117,6 @@ jobs:
             ".#packages.x86_64-linux.libosmos")"
           LIVE_CLOSURE=$(get_closure "${paths_array[@]}")
           LIVE_HASHES=$(echo "$LIVE_CLOSURE" | xargs -I{} basename {} | cut -c1-32 | sort -u)
-          stop_self_substituter
 
           oci_get_token
           existing_manifest=$(oci_get_manifest "cache-index")
@@ -165,3 +192,7 @@ jobs:
             echo ">>> GC complete, index updated"
             rm -f "$CONFIG_FILE"
           fi
+
+      - name: Stop the cache proxy
+        if: always()
+        run: .github/ci/nix-cache.sh stop || true
