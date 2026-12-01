@@ -40,6 +40,13 @@ jobs:
     name: Build and Cache evo-x2
     runs-on: ubuntu-latest
 
+    # Secrets are not exported into a `run` step's environment on their own. Without this
+    # mapping nix-cache.sh (proxy + preseed) and the cache builder have no GHCR credentials:
+    # the proxy falls back to an anonymous pull and `preseed` dies with
+    # "No authentication token available for GHCR".
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -117,8 +124,6 @@ jobs:
         run: .github/ci/nix-cache.sh preseed
 
       - name: Build hosts and publish cache
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           source "${NIXCACHE_SRC}/lib/cache-builder.sh"

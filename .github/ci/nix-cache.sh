@@ -17,6 +17,10 @@
 # Needs in the environment: NIXCACHE_REPO (lowercase owner/repo), NIXCACHE_SRC (the
 # nixcache-oci source tree), GH_TOKEN or GITHUB_TOKEN, optionally a key at
 # NIXCACHE_SIGNING_KEY_FILE (or $RUNNER_TEMP/signing-key).
+#
+# Actions does not export secrets into a `run` step by itself, so the workflow has to map
+# the token in a job-level `env:` block (GITHUB_TOKEN: secrets.GITHUB_TOKEN). An
+# unauthenticated proxy otherwise starts fine and then silently serves nothing.
 set -euo pipefail
 
 PORT="${NIXCACHE_PROXY_PORT:-37515}"
@@ -50,6 +54,14 @@ PUBLIC_KEYS=(
 log() { echo ">>> $*"; }
 die() { echo "::error::$*" >&2; exit 1; }
 
+# Fail here rather than 401 once per blob: an unset token looks identical to an empty cache.
+require_token() {
+  [[ -n "${GITHUB_TOKEN:-${GH_TOKEN:-}}" ]] && return 0
+  die "no GHCR token in the environment:" \
+      "map GITHUB_TOKEN: \${{ secrets.GITHUB_TOKEN }} into the job's env block" \
+      "(Actions does not export secrets into a run step by itself)"
+}
+
 signing_key_file() {
   if [[ -n "${NIXCACHE_SIGNING_KEY_FILE:-}" && -r "$NIXCACHE_SIGNING_KEY_FILE" ]]; then
     echo "$NIXCACHE_SIGNING_KEY_FILE"
@@ -61,6 +73,7 @@ signing_key_file() {
 proxy_up() { curl -fs --max-time 3 "$PROXY_URL/nix-cache-info" >/dev/null 2>&1; }
 
 cmd_proxy() {
+  require_token
   [[ -f "$PROXY_SCRIPT" ]] || die "proxy not found at $PROXY_SCRIPT"
 
   # NIXCACHE_UPSTREAM="" so the proxy never blocks on an upstream lookup: nix queries
@@ -118,6 +131,7 @@ cmd_configure() {
 cmd_status() { nix show-config 2>/dev/null | grep -E '^(substituters|extra-substituters|trusted-public-keys) ' || true; }
 
 cmd_preseed() {
+  require_token
   proxy_up || die "run 'proxy' before 'preseed'"
 
   # The index is the host's own closure: everything the runner would otherwise rebuild.

@@ -36,6 +36,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 240
 
+    # Job-wide: secrets are not exported into a `run` step's environment unless mapped, and
+    # both the preseed (nix-cache.sh) and the prune below need to read GHCR.
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -90,8 +95,6 @@ jobs:
           .github/ci/nix-cache.sh preseed
 
       - name: Run garbage collection
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           source "${NIXCACHE_SRC}/lib/cache-builder.sh"
