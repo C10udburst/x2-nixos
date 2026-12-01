@@ -39,8 +39,6 @@ jobs:
   build-and-cache:
     name: Build and Cache evo-x2
     runs-on: ubuntu-latest
-    # A warm cache only builds the delta; the cap is here for a cold nixpkgs bump.
-    timeout-minutes: 360
 
     steps:
       - name: Checkout repository
