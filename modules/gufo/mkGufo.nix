@@ -14,6 +14,11 @@
   sessions ? 1,
   port ? (config.services.gufo.backendPort or 8081),
   modelsDir ? (config.services.gufo.modelsDir or "/srv/models"),
+  # The HTTP body ceiling, `--max-request-bytes`. Upstream defaults to 8 MiB, which is the
+  # 413 `error_code=payload_too_large` a message log carrying several images gets before a
+  # single byte is parsed (base64 grows 4/3, so ~6 MiB of images is already over it). It is
+  # a runtime flag, so raising it costs no engine compile.
+  maxRequestBytes ? (config.services.gufo.maxRequestBytes or (512 * 1024 * 1024)),
   package ? null,
   # Engine modality -> the `gufo serve <kind>` subcommand and the on-disk shape it expects:
   #   llm    a GGUF (or a directory of shards) behind /v1/chat/completions
@@ -97,10 +102,13 @@
 
         # No --sessions: the image server has no slot pool to preallocate (it serializes
         # generations behind its own gate) and rejects the flag as unknown.
+        # A leading server option, so the image branch's "8 MiB default means 32 MiB"
+        # promotion cannot second-guess the number set here.
         ARGS=(
           serve
           --host 127.0.0.1
           --port "${toString port}"
+          --max-request-bytes "${toString maxRequestBytes}"
           image
           --model "$TARGET_PATH"
           --served-model-name "${remappedModel}"
@@ -134,6 +142,7 @@
           serve
           --host 127.0.0.1
           --port "${toString port}"
+          --max-request-bytes "${toString maxRequestBytes}"
           --sessions "${toString sessions}"
           llm
           --model "$FIRST_SHARD"
