@@ -104,6 +104,25 @@ Every model entry in `services.models` adheres to:
 * **Dashboard UI**: Tailwind CSS 4 + daisyUI 5 + Lightweight Charts™ with dual-domain controls and interactive playgrounds.
 * **Reservations API (`modules/dash/reservations.py`)**: CGI on `/api/reservations*`, state in SQLite. A client (by IP) may enqueue **any number** of waitlist tasks - including entries queued behind its own active lease - there is no per-client cap. `/api/reservations` answers `client.queue_positions` (every position that client owns) plus `client.queue_position` (earliest, for older clients); `POST cancel` with an `id` drops a single entry, without one it drops them all.
 
+### Request Payload Ceilings (image-heavy message logs)
+
+A chat request carrying images is refused by the **HTTP layer**, not by the context window: a
+message log whose base64 passes an engine's body ceiling is answered 413
+`payload_too_large` at `duration_ms` near zero. The chain, loosest to tightest:
+
+* **nginx (`modules/dash/default.nix`)**: `client_max_body_size 0` on the vhost and on `/v1/*`
+  with `proxy_request_buffering off` - nginx caps nothing.
+* **Router (`modules/switcher/`)**: `--max-body`, 512 MiB built in; raise it through
+  `services.switcher.extraArgs` if a client sends more than an engine accepts.
+* **Gufo**: `--max-request-bytes` (`services.gufo.maxRequestBytes`, default 512 MiB - upstream's
+  8 MiB default is the 413 hit here). A second ceiling is compiled in: `ImageReadBudget`'s
+  shared 20 MiB of *decoded* image bytes per request, which then answers 400
+  `request image byte budget exceeded`. `services.gufo.imageBudgetBytes` patches it at the cost
+  of a Gufo compile; null (the default) keeps the prebuilt binary.
+* **Kyojin**: aiohttp's `client_max_size`, which every flavour's `serve.py` hardcodes to 64 MiB.
+  `services.kyojin.maxBodyBytes` (default 512 MiB) patches only the thin `kyojinServe` wrapper,
+  so the engine venv stays substituted; null keeps upstream's value.
+
 ---
 
 ## 5. NPU Driver and Artifact Constraints
