@@ -25,8 +25,10 @@ export const METRICS = [
   { id: "cpu", chartId: "load" },
   { id: "gpu", chartId: "load" },
   { id: "npu", chartId: "load" },
+  { id: "disk_usage", chartId: "load" },
   { id: "cpu_temp", chartId: "temp" },
   { id: "gpu_temp", chartId: "temp" },
+  { id: "disk_temp", chartId: "temp" },
 ];
 
 export const CHARTS = [
@@ -44,6 +46,7 @@ export const CHARTS = [
       { key: "cpu", color: "warning", label: "CPU", decimals: 0, unit: "%", type: "line" },
       { key: "gpu", color: "info", label: "GPU", decimals: 0, unit: "%", type: "line" },
       { key: "npu", color: "accent", label: "NPU", decimals: 0, unit: "%", type: "line" },
+      { key: "disk_usage", color: "success", label: "Disk", decimals: 0, unit: "%", type: "line" },
     ],
   },
   {
@@ -51,6 +54,7 @@ export const CHARTS = [
     series: [
       { key: "cpu_temp", color: "warning", label: "CPU", decimals: 1, unit: "°C", type: "line" },
       { key: "gpu_temp", color: "info", label: "GPU", decimals: 1, unit: "°C", type: "line" },
+      { key: "disk_temp", color: "success", label: "Disk", decimals: 1, unit: "°C", type: "line" },
     ],
   },
 ];
