@@ -68,8 +68,11 @@ export function readTelemetry(data) {
     if (Number.isFinite(disk.temp_c)) {
       points.disk_temp = disk.temp_c;
     }
-    if (Number.isFinite(disk.usage_percent)) {
-      points.disk_usage = disk.usage_percent;
+    if (Number.isFinite(disk.read_mbps)) {
+      points.disk_read = disk.read_mbps;
+    }
+    if (Number.isFinite(disk.write_mbps)) {
+      points.disk_write = disk.write_mbps;
     }
   }
 

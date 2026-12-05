@@ -8,7 +8,7 @@ workload each and are switched, locked and unloaded independently.
 
 Provides:
 - /api/status: System RAM, GPU VRAM & GTT allocations, CPU load, NVMe disk temperatures and
-  usage, defined services and the active workload of each domain. It deliberately does NOT serialize the model registry:
+  read/write throughput, defined services and the active workload of each domain. It deliberately does NOT serialize the model registry:
   the gateway serves that as static JSON on /v1/models (see modules/dash/default.nix) and
   the dashboard fetches it once on page load. "Is this model loaded?" is answered on the
   client by comparing the registry id against active_gpu_model / active_npu_model.
@@ -293,14 +293,14 @@ def get_temperatures():
 
 
 def get_disk_stats():
-    """Per-NVMe-disk composite temperature plus usage percent of the filesystem it hosts.
+    """Per-NVMe-disk composite temperature plus read/write throughput in MB/s.
 
     Temperature comes from the kernel `nvme` hwmon (temp1 is the composite sensor; a
     labeled sensor wins when present). The disk is found through the hwmon's `device`
     symlink, which points at the NVMe controller directory holding the block device.
-    Usage is os.statvfs() of the shortest mount point whose /proc/mounts source is one of
-    the disk's partitions - btrfs subvolumes report the same backing device, so any of
-    their mount points answers for the whole disk.
+    Throughput is the delta of the sector counters in /sys/block/<disk>/stat between two
+    polls (state kept in /dev/shm, same pattern as the CPU busy percent), so the first
+    call after a boot reports None and every later call an MB/s rate.
     """
     disks = []
     for hwmon in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
@@ -358,53 +358,58 @@ def get_disk_stats():
         except Exception:
             pass
 
-        # Every partition of this disk (the disk itself may carry the filesystem).
-        partitions = {disk_name}
-        try:
-            for entry in os.listdir(f"/sys/block/{disk_name}"):
-                if entry.startswith(disk_name) and entry != disk_name:
-                    partitions.add(entry)
-        except Exception:
-            pass
-
-        usage_percent = None
-        used_gb = None
-        total_gb = None
-        mount = None
-        try:
-            with open("/proc/mounts", "r") as f:
-                for line in f:
-                    fields = line.split()
-                    if len(fields) < 3:
-                        continue
-                    source = fields[0].replace("\\040", " ")
-                    mnt = fields[1].replace("\\040", " ")
-                    if os.path.basename(source) not in partitions:
-                        continue
-                    if mount is None or len(mnt) < len(mount):
-                        mount = mnt
-        except Exception:
-            pass
-        if mount:
-            try:
-                st = os.statvfs(mount)
-                if st.f_blocks:
-                    usage_percent = round((st.f_blocks - st.f_bfree) / st.f_blocks * 100.0, 1)
-                    used_gb = round((st.f_blocks - st.f_bfree) * st.f_frsize / (1024**3), 1)
-                    total_gb = round(st.f_blocks * st.f_frsize / (1024**3), 1)
-            except Exception:
-                pass
+        read_mbps, write_mbps = get_disk_throughput(disk_name)
 
         disks.append({
             "name": disk_name,
             "model": model,
             "temp_c": temp_c,
-            "usage_percent": usage_percent,
-            "used_gb": used_gb,
-            "total_gb": total_gb,
+            "read_mbps": read_mbps,
+            "write_mbps": write_mbps,
         })
 
     return disks
+
+
+def get_disk_throughput(disk_name):
+    """(read_mbps, write_mbps) since the previous poll, or (None, None) on the first one.
+
+    /sys/block/<disk>/stat counts 512-byte sectors: field 3 is sectors read, field 7
+    sectors written. The previous counters plus a monotonic timestamp live in /dev/shm so
+    preforked CGI workers share one baseline.
+    """
+    try:
+        with open(f"/sys/block/{disk_name}/stat", "r") as f:
+            fields = f.read().split()
+        sectors_read = int(fields[2])
+        sectors_written = int(fields[6])
+    except Exception:
+        return None, None
+
+    now = time.monotonic()
+    state_file = f"/dev/shm/evo_disk_stat_{disk_name}"
+    prev = None
+    try:
+        with open(state_file, "r") as f:
+            parts = f.read().split()
+            if len(parts) >= 3:
+                prev = (float(parts[0]), int(parts[1]), int(parts[2]))
+    except Exception:
+        pass
+    try:
+        with open(state_file, "w") as f:
+            f.write(f"{now} {sectors_read} {sectors_written}\n")
+    except Exception:
+        pass
+
+    if prev is None:
+        return None, None
+    elapsed = now - prev[0]
+    if elapsed <= 0:
+        return None, None
+    read_mbps = max(0.0, round((sectors_read - prev[1]) * 512 / elapsed / 1e6, 1))
+    write_mbps = max(0.0, round((sectors_written - prev[2]) * 512 / elapsed / 1e6, 1))
+    return read_mbps, write_mbps
 
 
 def get_npu_busy_percent():
