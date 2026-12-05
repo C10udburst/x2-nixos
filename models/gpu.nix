@@ -40,6 +40,21 @@
       sessions = 8;
     };
 
+    # Qwen4 35B-A3B: the `qwen4exp` architecture Flash-Next grew out of - 40 layers, 256
+    #     experts with 8 routed per token, and the model's own MTP head inside the weights
+    #     (`blk.40`), so `--speculative mtp` needs no sidecar file. The built-in head keeps
+    #     56% of its drafts and decodes 82 tok/s; the separate Q8_0 file 51% at 76, so this
+    #     unit passes no `--mtp-model` (./dl.sh keeps that sidecar behind --with-mtp).
+    "qwen4-35b-a3b" = mkGufo {
+      modelId = "qwen4-35b-a3b";
+      description = "Qwen4 35B-A3B UD-Q4_K_XL with built-in MTP speculative decoding & vision";
+      modelPath = "qwen4-35b-a3b/UD-Q4_K_XL"; # two shards; the launcher takes the first
+      mmprojPath = "qwen4-35b-a3b/mmproj-BF16.gguf";
+      speculative = "mtp";
+      context = 1048576;
+      sessions = 5;
+    };
+
     # Multimodal OCR: GLM-OCR 0.9B
     "glm-ocr" = mkLlamaCpp {
       modelId = "glm-ocr";
@@ -197,9 +212,9 @@
     # Image domain: Qwen-Image-2.1-Turbo, Gufo's native BF16 DiT (no GGUF, no llama.cpp).
     #     `kind = "image"` swaps `gufo serve llm` for `gufo serve image`, so `modelPath` is a
     #     Diffusers *snapshot directory* - transformer/, vae/, text_encoder/, processor/,
-    #     scheduler/ beside model_index.json - placed by ./dl.sh at the revision Gufo's own
-    #     src/models/qwen_image_21/models.lock.json pins (32.5 GB; the DiT is 14.2, the
-    #     Qwen3-VL text encoder 17.5, the image VAE 0.7).
+    #     scheduler/ beside model_index.json - placed by `./dl.sh qwen-image-2.1-turbo` at the
+    #     revision Gufo's own src/models/qwen_image_21/models.lock.json pins (32.5 GB; the DiT
+    #     is 14.2, the Qwen3-VL text encoder 17.5, the image VAE 0.7).
     #
     # Answers on POST /v1/images/generations (JSON) and POST /v1/images/edits (multipart, up
     "qwen-image-2.1-turbo" = mkGufo {
@@ -208,6 +223,22 @@
       kind = "image";
       modelPath = "qwen-image-2.1-turbo";
       sessions = 1;
+    };
+
+    # Same Turbo snapshot with the consistency LoRA registered at startup and applied by
+    # default (`--lora-default`); requests can override via "loras", `[]` applies none.
+    "qwen-image-2.1-turbo-consistency" = mkGufo {
+      modelId = "qwen-image-2.1-turbo-consistency";
+      description = "Qwen-Image-2.1-Turbo BF16 + consistency LoRA - eight-step image generation & editing (/v1/images)";
+      kind = "image";
+      modelPath = "qwen-image-2.1-turbo";
+      sessions = 1;
+      extraArgs = [
+        "--lora"
+        "consistency=/srv/models/qwen-image-2.1-turbo/lora/qwen-image-2.1-consistency.safetensors"
+        "--lora-default"
+        "consistency:1"
+      ];
     };
   };
 }
