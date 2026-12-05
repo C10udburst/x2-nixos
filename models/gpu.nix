@@ -54,8 +54,8 @@
       modelPath = "qwen4-35b-a3b/UD-Q4_K_XL"; # two shards; the launcher takes the first
       mmprojPath = "qwen4-35b-a3b/mmproj-BF16.gguf";
       speculative = "mtp";
-      context = 1048576;
-      sessions = 5;
+      context = 524288;
+      sessions = 4;
     };
 
     # Multimodal OCR: GLM-OCR 0.9B
