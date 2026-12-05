@@ -78,8 +78,13 @@ Every model entry in `services.models` adheres to:
   Qwen-Image-2.1 Diffusers **snapshot directory** (`gufo serve image`) at `/v1/images/generations`
   and `/v1/images/edits`, publishes `capabilities = [ "images" ]`, reports `modelDir` so the router
   pre-flights the weights, and takes `aliases` as further `--served-model-name` spellings.
-  `qwen-image-2.1-turbo` is the image entry; `./dl.sh` (repo root) places its snapshot at the
-  revision Gufo's `src/models/qwen_image_21/models.lock.json` pins and checks every SHA-256.
+  `qwen-image-2.1-turbo` is the image entry; `./dl.sh qwen-image-2.1-turbo` (repo root) places
+  its snapshot at the revision Gufo's `src/models/qwen_image_21/models.lock.json` pins and
+  checks every SHA-256.
+  `qwen4-35b-a3b` is the `qwen4exp` text entry (256 experts, 8 routed): its MTP head ships
+  inside the weights at `blk.40`, so the unit passes `--speculative mtp` with no `--mtp-model`
+  sidecar - the built-in head keeps 56% of its drafts at 82 tok/s, the separate Q8_0 file 51%
+  at 76. `./dl.sh` keeps that sidecar behind `--with-mtp`.
 * **`mkLlamaCpp`**: Standard `llama-server` GGUF service with ROCm acceleration.
 * **`mkOpenFlow`**: OpenFlowLM service per model on the XDNA 2 NPU (`chat` or `asr`).
 * **`mkKyojin`**: ExLlamaV3/Kyojin inference service running native ROCm on gfx1151.
@@ -87,6 +92,18 @@ Every model entry in `services.models` adheres to:
   exceed memory: DeepSeek-V4.1-Flash streams its experts from the SSD. Its command line is
   a generated `osmos.json`, so one pack directory backs both the stock and the
   `-uncensored` entry - the abliteration is one `overlay` key over shared weights.
+
+### Weight Placement (`./dl.sh`)
+
+`./dl.sh <model>` (repo root) fills `/srv/models` through the Hugging Face CLI (`hf`,
+`huggingface-cli`, or nixpkgs' `huggingface-hub` through `nix run` when neither is on PATH).
+It pins nothing of its own: repo, revision, every file, size and SHA-256 come from Gufo's own
+`src/models/<arch>/models.lock.json` at the revision `flake.lock` names - resolved with one
+`nix eval` of `inputs.gufo.outPath`, no build - so `nix flake update gufo` moves these
+downloads with the engine and a file whose bytes disagree with the lock is deleted, not kept.
+`--list` shows what it can place, `--dry-run` prints the plan, `--verify` re-hashes what is on
+disk, `--force` refetches. Placed files are remembered under `<models dir>/.verified/`, so a
+second run hashes nothing, and interrupted transfers resume out of `<dir>/.cache`.
 
 ---
 
@@ -115,10 +132,18 @@ message log whose base64 passes an engine's body ceiling is answered 413
 * **Router (`modules/switcher/`)**: `--max-body`, 512 MiB built in; raise it through
   `services.switcher.extraArgs` if a client sends more than an engine accepts.
 * **Gufo**: `--max-request-bytes` (`services.gufo.maxRequestBytes`, default 512 MiB - upstream's
-  8 MiB default is the 413 hit here). A second ceiling is compiled in: `ImageReadBudget`'s
-  shared 20 MiB of *decoded* image bytes per request, which then answers 400
-  `request image byte budget exceeded`. `services.gufo.imageBudgetBytes` patches it at the cost
-  of a Gufo compile; null (the default) keeps the prebuilt binary.
+  8 MiB default is the 413 hit here). A second ceiling is compiled in with no flag to move it:
+  `ImageReadBudget` reads every image of a request against one shared budget of *decoded* bytes,
+  20 MiB upstream, which then answers 400 `request image byte budget exceeded`. Gufo's own
+  `kMaxEncodedImageBytes` also refuses any *single* image past 20 MiB encoded. 20 MiB is roughly
+  fifteen screenshots, so `configuration.nix` patches the budget to 1 GiB - above anything a
+  512 MiB body can carry (~384 MiB of base64-decoded image bytes), which leaves
+  `--max-request-bytes` as the single ceiling that decides a request. The module default null
+  skips the patch and keeps the prebuilt binary. The patch is a `postPatch` on the unpacked
+  tree, so all its build inputs (ROCm, HIP clang, curl, the Rust toolchain) are untouched and
+  only Gufo itself compiles. The header moved to `src/formats/image/image.hpp` with the tree
+  split and used to sit in `src/core/image.hpp`; the `postPatch` tries both and fails the build
+  when neither carries the constant, so a rename cannot silently restore the 20 MiB limit.
 * **Kyojin**: aiohttp's `client_max_size`, which every flavour's `serve.py` hardcodes to 64 MiB.
   `services.kyojin.maxBodyBytes` (default 512 MiB) patches only the thin `kyojinServe` wrapper,
   so the engine venv stays substituted; null keeps upstream's value.

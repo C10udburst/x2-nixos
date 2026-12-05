@@ -29,6 +29,18 @@
   # /v1/* is routed by the Rust daemon (unix socket) instead of the FastCGI switcher.sh CGI.
   services.switcher.enable = true;
 
+  # A message log carrying images gets past a second Gufo limit, one with no CLI flag: every
+  # image of a request is read against a single shared budget of *decoded* bytes
+  # (`ImageReadBudget::remaining_bytes`, src/formats/image/image.hpp), and upstream compiles
+  # it to 20 MiB - so ~15 screenshots answer 400 "request image byte budget exceeded" even
+  # though the 512 MiB `--max-request-bytes` ceiling lets the body in. Raising it is a source
+  # patch, so the first deploy compiles the engine (CI caches it afterwards).
+  #
+  # 1 GiB puts the budget above anything the HTTP layer can deliver: a 512 MiB body is base64,
+  # so at most ~384 MiB of image bytes arrive inside it. The image budget therefore stops
+  # deciding requests, and `--max-request-bytes` becomes the single ceiling it reads as.
+  services.gufo.imageBudgetBytes = 1024 * 1024 * 1024;
+
   # Second inference domain: the XDNA 2 NPU runs its own single workload in parallel with the
   # iGPU (per-domain Rule 1). See modules/npu/README.md for what AMD still blocks.
   services.npu.enable = true;
