@@ -300,7 +300,9 @@ def get_disk_stats():
     symlink, which points at the NVMe controller directory holding the block device.
     Throughput is the delta of the sector counters in /sys/block/<disk>/stat between two
     polls (state kept in /dev/shm, same pattern as the CPU busy percent), so the first
-    call after a boot reports None and every later call an MB/s rate.
+    call after a boot reports None and every later call an MB/s rate. The read/write
+    percentages are that rate against the disk's theoretical PCIe link bandwidth, so the
+    dashboard can plot every series on one 0-100 scale.
     """
     disks = []
     for hwmon in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
@@ -359,6 +361,12 @@ def get_disk_stats():
             pass
 
         read_mbps, write_mbps = get_disk_throughput(disk_name)
+        link_mbps = get_disk_link_mbps(disk_name)
+
+        def pct_of_link(mbps):
+            if mbps is None or not link_mbps:
+                return None
+            return round(min(100.0, mbps * 100.0 / link_mbps), 1)
 
         disks.append({
             "name": disk_name,
@@ -366,9 +374,41 @@ def get_disk_stats():
             "temp_c": temp_c,
             "read_mbps": read_mbps,
             "write_mbps": write_mbps,
+            "link_mbps": link_mbps,
+            "read_pct": pct_of_link(read_mbps),
+            "write_pct": pct_of_link(write_mbps),
         })
 
     return disks
+
+
+def get_disk_link_mbps(disk_name):
+    """Theoretical PCIe throughput of one disk in MB/s, or None when unknowable.
+
+    /sys/block/<disk>/device points at the NVMe controller dir; two dirnames up is the PCI
+    function carrying max_link_speed ("16.0 GT/s PCIe") and max_link_width. Per-lane rate
+    times encoding efficiency (8b/10b for Gen1/2, 128b/130b for Gen3-5, 246/256 for Gen6)
+    times lanes gives the usable link bandwidth.
+    """
+    try:
+        ctrl = os.path.realpath(os.path.join(f"/sys/block/{disk_name}", "device"))
+        pci_dir = os.path.dirname(os.path.dirname(ctrl))
+        with open(os.path.join(pci_dir, "max_link_speed"), "r") as f:
+            gt_per_s = float(f.read().split()[0])
+        with open(os.path.join(pci_dir, "max_link_width"), "r") as f:
+            lanes = int(f.read().strip())
+    except Exception:
+        return None
+    if gt_per_s <= 0 or lanes <= 0:
+        return None
+
+    if gt_per_s <= 5.0:
+        encoding = 0.8
+    elif gt_per_s >= 64.0:
+        encoding = 246.0 / 256.0
+    else:
+        encoding = 128.0 / 130.0
+    return round(gt_per_s * encoding * lanes * 1000.0 / 8.0, 1)
 
 
 def get_disk_throughput(disk_name):
