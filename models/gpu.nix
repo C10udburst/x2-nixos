@@ -54,8 +54,8 @@
       modelPath = "qwen4-35b-a3b/UD-Q4_K_XL"; # two shards; the launcher takes the first
       mmprojPath = "qwen4-35b-a3b/mmproj-BF16.gguf";
       speculative = "mtp";
-      context = 262144;
-      sessions = 2;
+      context = 1048576;
+      sessions = 5;
     };
 
     # Multimodal OCR: GLM-OCR 0.9B
@@ -226,6 +226,22 @@
       kind = "image";
       modelPath = "qwen-image-2.1-turbo";
       sessions = 1;
+    };
+
+    # Same Turbo snapshot with the consistency LoRA registered at startup and applied by
+    # default (`--lora-default`); requests can override via "loras", `[]` applies none.
+    "qwen-image-2.1-turbo-consistency" = mkGufo {
+      modelId = "qwen-image-2.1-turbo-consistency";
+      description = "Qwen-Image-2.1-Turbo BF16 + consistency LoRA - eight-step image generation & editing (/v1/images)";
+      kind = "image";
+      modelPath = "qwen-image-2.1-turbo";
+      sessions = 1;
+      extraArgs = [
+        "--lora"
+        "consistency=/srv/models/qwen-image-2.1-turbo/lora/qwen-image-2.1-consistency.safetensors"
+        "--lora-default"
+        "consistency:1"
+      ];
     };
   };
 }
