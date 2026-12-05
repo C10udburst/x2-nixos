@@ -68,11 +68,12 @@ export function readTelemetry(data) {
     if (Number.isFinite(disk.temp_c)) {
       points.disk_temp = disk.temp_c;
     }
-    if (Number.isFinite(disk.read_mbps)) {
-      points.disk_read = disk.read_mbps;
+    // Percent of the disk's theoretical PCIe bandwidth: one 0-100 scale for the load chart.
+    if (Number.isFinite(disk.read_pct)) {
+      points.disk_read_pct = disk.read_pct;
     }
-    if (Number.isFinite(disk.write_mbps)) {
-      points.disk_write = disk.write_mbps;
+    if (Number.isFinite(disk.write_pct)) {
+      points.disk_write_pct = disk.write_pct;
     }
   }
 
