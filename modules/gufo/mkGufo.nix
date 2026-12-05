@@ -66,9 +66,19 @@
     image = [ "images" ];
   };
 
+  # Resolution order mirrors ./../kyojin/mkKyojin.nix: an explicit `package`, then the engine
+  # the gufo module selected (`services.gufo.package` is where a patched build lands), then the
+  # bare flake output. Skipping the middle step would hand every unit the unpatched engine and
+  # make services.gufo.imageBudgetBytes dead code.
   gufoPkg =
     if package != null
     then package
+    else if
+      config.services ? gufo
+      && config.services.gufo ? package
+      && config.services.gufo.package != null
+    then
+      config.services.gufo.package
     else if inputs ? gufo && inputs.gufo ? packages
     then inputs.gufo.packages.${pkgs.system}.default
     else pkgs.gufo or null;
