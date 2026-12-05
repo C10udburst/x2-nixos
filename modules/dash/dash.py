@@ -7,8 +7,8 @@ Dual-domain workload model: the GPU (RDNA 3.5) and NPU (XDNA 2) domains hold at 
 workload each and are switched, locked and unloaded independently.
 
 Provides:
-- /api/status: System RAM, GPU VRAM & GTT allocations, CPU load, defined services and the
-  active workload of each domain. It deliberately does NOT serialize the model registry:
+- /api/status: System RAM, GPU VRAM & GTT allocations, CPU load, NVMe disk temperatures and
+  usage, defined services and the active workload of each domain. It deliberately does NOT serialize the model registry:
   the gateway serves that as static JSON on /v1/models (see modules/dash/default.nix) and
   the dashboard fetches it once on page load. "Is this model loaded?" is answered on the
   client by comparing the registry id against active_gpu_model / active_npu_model.
@@ -292,6 +292,121 @@ def get_temperatures():
     return cpu_temp, gpu_temp
 
 
+def get_disk_stats():
+    """Per-NVMe-disk composite temperature plus usage percent of the filesystem it hosts.
+
+    Temperature comes from the kernel `nvme` hwmon (temp1 is the composite sensor; a
+    labeled sensor wins when present). The disk is found through the hwmon's `device`
+    symlink, which points at the NVMe controller directory holding the block device.
+    Usage is os.statvfs() of the shortest mount point whose /proc/mounts source is one of
+    the disk's partitions - btrfs subvolumes report the same backing device, so any of
+    their mount points answers for the whole disk.
+    """
+    disks = []
+    for hwmon in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        try:
+            with open(os.path.join(hwmon, "name"), "r") as f:
+                hwmon_name = f.read().strip().lower()
+        except Exception:
+            continue
+        if hwmon_name != "nvme":
+            continue
+
+        # Prefer a sensor explicitly labeled "Composite", else the first positive reading.
+        temp_c = None
+        fallback_c = None
+        for tp in sorted(glob.glob(os.path.join(hwmon, "temp*_input"))):
+            idx = os.path.basename(tp).split("_")[0]
+            try:
+                with open(tp, "r") as f:
+                    val = int(f.read().strip())
+            except Exception:
+                continue
+            if val <= 0:
+                continue
+            reading = round(val / 1000.0, 1)
+            label_path = os.path.join(hwmon, f"{idx}_label")
+            label = ""
+            if os.path.exists(label_path):
+                try:
+                    with open(label_path, "r") as f:
+                        label = f.read().strip().lower()
+                except Exception:
+                    pass
+            if "composite" in label:
+                temp_c = reading
+                break
+            if fallback_c is None:
+                fallback_c = reading
+        if temp_c is None:
+            temp_c = fallback_c
+
+        # hwmon device -> NVMe controller dir -> its nvmeXnY block device directory.
+        ctrl_dir = os.path.realpath(os.path.join(hwmon, "device"))
+        disk_name = None
+        for cand in sorted(glob.glob(os.path.join(ctrl_dir, "nvme*n1"))):
+            if os.path.isdir(cand):
+                disk_name = os.path.basename(cand)
+                break
+        if disk_name is None:
+            continue
+
+        model = None
+        try:
+            with open(f"/sys/block/{disk_name}/device/model", "r") as f:
+                model = " ".join(f.read().split()) or None
+        except Exception:
+            pass
+
+        # Every partition of this disk (the disk itself may carry the filesystem).
+        partitions = {disk_name}
+        try:
+            for entry in os.listdir(f"/sys/block/{disk_name}"):
+                if entry.startswith(disk_name) and entry != disk_name:
+                    partitions.add(entry)
+        except Exception:
+            pass
+
+        usage_percent = None
+        used_gb = None
+        total_gb = None
+        mount = None
+        try:
+            with open("/proc/mounts", "r") as f:
+                for line in f:
+                    fields = line.split()
+                    if len(fields) < 3:
+                        continue
+                    source = fields[0].replace("\\040", " ")
+                    mnt = fields[1].replace("\\040", " ")
+                    if os.path.basename(source) not in partitions:
+                        continue
+                    if mount is None or len(mnt) < len(mount):
+                        mount = mnt
+        except Exception:
+            pass
+        if mount:
+            try:
+                st = os.statvfs(mount)
+                if st.f_blocks:
+                    usage_percent = round((st.f_blocks - st.f_bfree) / st.f_blocks * 100.0, 1)
+                    used_gb = round((st.f_blocks - st.f_bfree) * st.f_frsize / (1024**3), 1)
+                    total_gb = round(st.f_blocks * st.f_frsize / (1024**3), 1)
+            except Exception:
+                pass
+
+        disks.append({
+            "name": disk_name,
+            "model": model,
+            "temp_c": temp_c,
+            "usage_percent": usage_percent,
+            "used_gb": used_gb,
+            "total_gb": total_gb,
+        })
+
+    return disks
+
+
 def get_npu_busy_percent():
     stat_file = "/dev/shm/evo_npu_stat"
     for accel in sorted(glob.glob("/sys/class/accel/accel[0-9]/device")):
@@ -440,6 +555,7 @@ def get_system_stats():
             "cpu_c": cpu_temp,
             "gpu_c": gpu_temp,
         },
+        "disks": get_disk_stats(),
         "load_avg": load_avg,
     }
 

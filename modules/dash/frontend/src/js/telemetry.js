@@ -62,9 +62,21 @@ export function readTelemetry(data) {
     subs.load = `CPU: ${round(points.cpu ?? 0, 0)}% • GPU: ${round(points.gpu ?? 0, 0)}% • NPU: ${round(points.npu ?? 0, 0)}%`;
   }
 
+  // First disk backs the static chart series; multi-disk hosts only chart disk[0].
+  const disk = Array.isArray(data.disks) ? data.disks[0] : null;
+  if (disk) {
+    if (Number.isFinite(disk.temp_c)) {
+      points.disk_temp = disk.temp_c;
+    }
+    if (Number.isFinite(disk.usage_percent)) {
+      points.disk_usage = disk.usage_percent;
+    }
+  }
+
   const cpuTempStr = Number.isFinite(points.cpu_temp) ? `${round(points.cpu_temp, 0)}°C` : "--";
   const gpuTempStr = Number.isFinite(points.gpu_temp) ? `${round(points.gpu_temp, 0)}°C` : "--";
-  subs.temp = `CPU ${cpuTempStr} • GPU ${gpuTempStr}`;
+  const diskTempStr = Number.isFinite(points.disk_temp) ? `${round(points.disk_temp, 0)}°C` : "--";
+  subs.temp = `CPU ${cpuTempStr} • GPU ${gpuTempStr} • Disk ${diskTempStr}`;
 
   return { points, subs };
 }
