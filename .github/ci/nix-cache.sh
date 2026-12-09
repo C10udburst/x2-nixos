@@ -2,11 +2,13 @@
 #
 # nix-cache.sh — runner-side glue for the project's GHCR binary cache (nixcache-oci).
 #
-# Why this exists: `cache-builder.sh` starts its own proxy and appends it to nix.conf, but a
-# long-lived nix-daemon reads nix.conf once at startup, so the append is invisible to the
-# builds that follow — the runner then recompiles ROCm/LLVM from source for six hours. Every
-# subcommand below ends with the daemon restart that makes the cache actually visible, and
-# `preseed` sidesteps the question entirely by pulling the cached NARs into the store first.
+# Why this exists: without the proxy in the nix config the runner recompiles ROCm/LLVM from
+# source for six hours (and then dies on GitHub's default 360-minute job timeout). The
+# settings go into the *user* nix.conf (~/.config/nix/nix.conf), which the nix client reads
+# on every invocation — NOT into /etc/nix/nix.conf, which Determinate Nix owns and
+# determinate-nixd rewrites back to its managed defaults, silently dropping manual appends
+# (even the installer's own extra-conf). This mirrors what the nixos repo's cache workers
+# do via cache-builder.sh's user-config fallback.
 #
 #   proxy      start nixcache-proxy, wait for it, prove its signing key matches the secret
 #   configure  write substituters + keys to /etc/nix/nix.conf, restart nix-daemon, print all
@@ -104,10 +106,7 @@ cmd_proxy() {
 cmd_configure() {
   local subs=("${SUBSTITUTERS[@]}") keys=("${PUBLIC_KEYS[@]}")
   if proxy_up; then
-    # trusted-substituters lets an untrusted client pass --option substituters=... and have
-    # the daemon honour it; without it the daemon drops the setting in silence.
     subs=("http://127.0.0.1:$PORT" "${subs[@]}")
-    printf 'extra-trusted-substituters = http://127.0.0.1:%s\n' "$PORT" | sudo tee -a /etc/nix/nix.conf >/dev/null
     local key_file
     key_file=$(signing_key_file)
     [[ -z "$key_file" ]] || keys=("$(nix key convert-secret-to-public <"$key_file")" "${keys[@]}")
@@ -115,17 +114,27 @@ cmd_configure() {
     echo "::warning::cache proxy is not up — the runner will rebuild whatever the host pushed"
   fi
 
-  printf 'extra-substituters = %s\n' "${subs[*]}" | sudo tee -a /etc/nix/nix.conf >/dev/null
-  printf 'extra-trusted-public-keys = %s\n' "${keys[*]}" | sudo tee -a /etc/nix/nix.conf >/dev/null
+  # User config, not /etc/nix/nix.conf: Determinate Nix regenerates the system file from
+  # its own managed state (dropping appends — and even extra-conf — see the 2026-12-05
+  # runs where max-jobs reverted to auto and the proxy vanished from show-config). The nix
+  # client re-reads the user config per invocation, so no daemon restart is involved.
+  local user_conf="${HOME}/.config/nix/nix.conf"
+  mkdir -p "$(dirname "$user_conf")"
+  {
+    printf 'extra-substituters = %s\n' "${subs[*]}"
+    printf 'extra-trusted-substituters = http://127.0.0.1:%s\n' "$PORT"
+    printf 'extra-trusted-public-keys = %s\n' "${keys[*]}"
+  } >>"$user_conf"
 
-  # The whole point: nix-daemon caches its config from startup.
-  sudo systemctl restart nix-daemon.service || sudo systemctl restart nix-daemon.socket || true
-  sleep 1
-
-  log "effective nix.conf:"
-  sudo grep -E 'substitut|public-keys|require-sigs|max-jobs|cores' /etc/nix/nix.conf || true
+  log "user nix.conf ($user_conf):"
+  grep -E 'substitut|public-keys' "$user_conf" || true
   log "as nix sees it:"
   nix show-config 2>/dev/null | grep -E '^(substituters|extra-substituters|trusted-public-keys|require-sigs) ' || true
+
+  # Fail here rather than silently rebuilding the entire closure for six hours.
+  if proxy_up && ! nix show-config 2>/dev/null | grep -q "127.0.0.1:$PORT"; then
+    die "the proxy did not make it into nix's config — every build would be a rebuild"
+  fi
 }
 
 cmd_status() { nix show-config 2>/dev/null | grep -E '^(substituters|extra-substituters|trusted-public-keys) ' || true; }

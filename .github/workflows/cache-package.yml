@@ -1,0 +1,146 @@
+name: Cache Package
+
+# Builds ONE flake ref (a standalone package or a nixosConfiguration toplevel) and publishes
+# everything it had to build locally to the shared GHCR OCI cache. Called by
+# build-and-cache.yml once per matrix entry, mirroring the nixos repo's cache-worker.yml:
+# small packages finish in minutes, one failing package no longer sinks the whole run, and
+# index fragments are merged by the publish-index job instead of racing on the shared tag.
+
+on:
+  workflow_call:
+    inputs:
+      name:
+        description: "Short label for the job and the index fragment artifact"
+        required: true
+        type: string
+      ref:
+        description: "Flake ref to build, e.g. .#packages.x86_64-linux.switcher"
+        required: true
+        type: string
+      preseed:
+        description: "Pull the whole GHCR index closure into the runner store first"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  cache:
+    name: Cache ${{ inputs.name }}
+    runs-on: ubuntu-latest
+
+    # Secrets are not exported into a `run` step's environment on their own. Without this
+    # mapping nix-cache.sh (proxy + preseed) and the cache builder have no GHCR credentials.
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The pipeline keeps the closure on disk twice (store + NAR dump), so reclaim as much
+      # of the pre-baked runner image as is safe to lose.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost \
+            /opt/hostedtoolcache "$AGENT_TOOLSDIRECTORY" 2>/dev/null || true
+          sudo docker image prune --all --force 2>/dev/null || true
+          df -h
+
+      - name: Set Swap Space
+        uses: pierotofy/set-swap-space@fc79b3f67fa8a838184ce84a674ca12238d2c761 # master
+        with:
+          swap-size-gb: 10
+
+      # Only scheduling here. Substituters and signing keys are written by nix-cache.sh,
+      # into the user nix.conf (the system file is Determinate-managed and rewritten).
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          extra-conf: |
+            max-jobs = 1
+            cores = 2
+
+      - name: Setup signing key
+        run: |
+          if [[ -n "${{ secrets.NIX_SIGNING_KEY }}" ]]; then
+            echo "${{ secrets.NIX_SIGNING_KEY }}" > "$RUNNER_TEMP/signing-key"
+            chmod 600 "$RUNNER_TEMP/signing-key"
+            echo "NIXCACHE_SIGNING_KEY_FILE=$RUNNER_TEMP/signing-key" >> "$GITHUB_ENV"
+            nix key convert-secret-to-public < "$RUNNER_TEMP/signing-key" > "$RUNNER_TEMP/signing-key.pub"
+            echo ">>> Signing key configured: $(cat "$RUNNER_TEMP/signing-key.pub")"
+          else
+            echo "::error::NIX_SIGNING_KEY is not set — push_local.sh signs with it and nothing would substitute"
+            exit 1
+          fi
+
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      # Resolve the cache builder once: the proxy, the OCI helpers and the upload pipeline
+      # all come from the same locked rev the host uses.
+      - name: Resolve cache builder
+        run: |
+          REPO=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          SRC=$(nix eval --raw --impure --expr '(builtins.getFlake (toString ./.)).inputs.nixcache-oci.outPath')
+          {
+            echo "NIXCACHE_REPO=$REPO"
+            echo "NIXCACHE_IMAGE=ghcr.io/$REPO/nix-cache"
+            echo "NIXCACHE_CONFIG_DIR=."
+            echo "NIXCACHE_SRC=$SRC"
+          } >> "$GITHUB_ENV"
+
+      - name: Serve the cache locally and wire up nix
+        run: |
+          chmod +x .github/ci/nix-cache.sh
+          .github/ci/nix-cache.sh proxy
+          .github/ci/nix-cache.sh configure
+
+      # Off by default: substitution happens on demand during the build, and preseed pulls
+      # the entire index closure (~1768 paths) which can exceed the runner's free disk.
+      - name: Pre-seed the store from the cache
+        if: ${{ inputs.preseed }}
+        run: .github/ci/nix-cache.sh preseed
+
+      - name: Build and publish cache
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          source "${NIXCACHE_SRC}/lib/cache-builder.sh"
+
+          # The proxy started above is the self-substituter; upstream's helper would start a
+          # second one and re-append a nix.conf the running daemon never re-reads.
+          start_self_substituter() {
+            SELF_PROXY_PID=$(cat "${RUNNER_TEMP}/nixcache-proxy.pid" 2>/dev/null || true)
+            info "reusing cache proxy on 127.0.0.1:${NIXCACHE_PROXY_PORT:-37515} (pid ${SELF_PROXY_PID:-none})"
+          }
+
+          discover_outputs() {
+            echo "$REF"
+          }
+
+          full_pipeline
+          .github/ci/nix-cache.sh status
+
+          # Park the index this run produced (existing entries + this worker's new ones) so
+          # publish-index can merge all workers without racing on the shared cache-index.
+          if [[ -f "$NIXCACHE_WORK_DIR/cache-index.json" ]]; then
+            cp "$NIXCACHE_WORK_DIR/cache-index.json" "cache-fragment-${{ inputs.name }}.json"
+          fi
+
+      - name: Upload index fragment
+        if: ${{ hashFiles('cache-fragment-*.json') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cache-fragment-${{ inputs.name }}
+          path: cache-fragment-${{ inputs.name }}.json
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Stop the cache proxy
+        if: always()
+        run: .github/ci/nix-cache.sh stop || true

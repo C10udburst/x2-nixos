@@ -1,12 +1,15 @@
 name: Build and Cache Hosts
 
-# Builds the evo-x2 system closure plus the standalone engine packages and pushes every
-# store path that no upstream cache carries to ghcr.io/<repo>/nix-cache (nixcache-oci).
+# Matrix builder: discover the flake refs (the evo-x2 toplevel plus every standalone
+# package except the ones a runner cannot build), build each one in its own job via
+# cache-package.yml, then merge the per-worker index fragments into the single
+# cache-index manifest the proxies serve.
 #
 # Local-first: ./push_local.sh on the evo-x2 primes that cache with everything it built, so
 # this workflow is the delta builder and the safety net for commits that were never built
 # locally. Reading that cache back is what keeps a run to minutes instead of six hours, and
-# .github/ci/nix-cache.sh is the code that makes the runner's nix-daemon actually see it.
+# .github/ci/nix-cache.sh is the code that makes the runner's nix actually see it (into the
+# *user* nix.conf — /etc/nix/nix.conf is Determinate-managed and gets rewritten).
 
 on:
   push:
@@ -22,7 +25,7 @@ on:
       preseed:
         description: "Pull the paths already in the GHCR cache into the runner store first"
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: read
@@ -32,126 +35,149 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  PRESEED: ${{ inputs.preseed != false }}
-
 jobs:
-  build-and-cache:
-    name: Build and Cache evo-x2
+  discover:
+    name: Discover flake refs
     runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.list.outputs.matrix }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-    # Secrets are not exported into a `run` step's environment on their own. Without this
-    # mapping nix-cache.sh (proxy + preseed) and the cache builder have no GHCR credentials:
-    # the proxy falls back to an anonymous pull and `preseed` dies with
-    # "No authentication token available for GHCR".
-    env:
-      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+
+      - name: List refs
+        id: list
+        run: |
+          set -euo pipefail
+          {
+            echo '{"name":"evo-x2","ref":".#nixosConfigurations.evo-x2.config.system.build.toplevel"}'
+            # Every standalone package, except openflowlm-full: its mlir-aie/Peano toolchain
+            # and BERT kernels need /dev/accel* plus __noChroot, which no runner has.
+            nix eval --impure --expr \
+              '(builtins.getFlake (toString ./.)).packages.x86_64-linux' \
+              --apply 'attrs: builtins.concatStringsSep "\n" (builtins.attrNames attrs)' \
+              --raw 2>/dev/null |
+              grep -v '^$' | grep -v '^openflowlm-full$' |
+              while read -r pkg; do
+                printf '{"name":"%s","ref":".#packages.x86_64-linux.%s"}\n' "$pkg" "$pkg"
+              done
+            if [[ "${{ inputs.with_installer_iso }}" == "true" ]]; then
+              echo '{"name":"installer-iso","ref":"./iso#nixosConfigurations.installer-iso.config.system.build.isoImage"}'
+            fi
+          } | jq -s -c '{include: .}' > matrix.json
+          cat matrix.json
+          echo "matrix=$(cat matrix.json)" >> "$GITHUB_OUTPUT"
+
+  cache:
+    name: Cache ${{ matrix.name }}
+    needs: discover
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.discover.outputs.matrix) }}
+    uses: ./.github/workflows/cache-package.yml
+    secrets: inherit
+    with:
+      name: ${{ matrix.name }}
+      ref: ${{ matrix.ref }}
+      preseed: ${{ inputs.preseed == true }}
+
+  publish-index:
+    name: Publish merged cache index
+    needs: [discover, cache]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # The pipeline keeps the closure on disk twice (store + NAR dump), so reclaim as much
-      # of the pre-baked runner image as is safe to lose.
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost \
-            /opt/hostedtoolcache "$AGENT_TOOLSDIRECTORY" 2>/dev/null || true
-          sudo docker image prune --all --force 2>/dev/null || true
-          df -h
-
-      - name: Set Swap Space
-        uses: pierotofy/set-swap-space@fc79b3f67fa8a838184ce84a674ca12238d2c761 # master
-        with:
-          swap-size-gb: 10
-
-      # Only scheduling here. Substituters and signing keys are written by nix-cache.sh,
-      # after the proxy is listening and with a daemon restart attached.
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+
+      - name: Download index fragments
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          extra-conf: |
-            max-jobs = 1
-            cores = 2
+          pattern: cache-fragment-*
+          path: fragments
 
-      - name: Setup signing key
-        run: |
-          if [[ -n "${{ secrets.NIX_SIGNING_KEY }}" ]]; then
-            echo "${{ secrets.NIX_SIGNING_KEY }}" > "$RUNNER_TEMP/signing-key"
-            chmod 600 "$RUNNER_TEMP/signing-key"
-            echo "NIXCACHE_SIGNING_KEY_FILE=$RUNNER_TEMP/signing-key" >> "$GITHUB_ENV"
-            nix key convert-secret-to-public < "$RUNNER_TEMP/signing-key" > "$RUNNER_TEMP/signing-key.pub"
-            PUB=$(cat "$RUNNER_TEMP/signing-key.pub")
-            echo ">>> Signing key configured: $PUB"
-            {
-              echo "## Cache signing key"
-              echo ""
-              echo "Paste into \`modules/nix.nix\` (\`cachePublicKey\`) and use the same secret locally:"
-              echo ""
-              echo "\`\`\`"
-              echo "$PUB"
-              echo "\`\`\`"
-            } >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "::error::NIX_SIGNING_KEY is not set — push_local.sh signs with it and nothing would substitute"
-            exit 1
-          fi
-
-      - name: Log in to GHCR
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-
-      # Resolve the cache builder once: the proxy, the OCI helpers and the upload pipeline
-      # all come from the same locked rev the host uses.
-      - name: Resolve cache builder
-        run: |
-          REPO=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
-          SRC=$(nix eval --raw --impure --expr '(builtins.getFlake (toString ./.)).inputs.nixcache-oci.outPath')
-          {
-            echo "NIXCACHE_REPO=$REPO"
-            echo "NIXCACHE_IMAGE=ghcr.io/$REPO/nix-cache"
-            echo "NIXCACHE_CONFIG_DIR=."
-            echo "NIXCACHE_SRC=$SRC"
-          } >> "$GITHUB_ENV"
-
-      - name: Serve the cache locally and wire up nix-daemon
-        run: |
-          chmod +x .github/ci/nix-cache.sh
-          .github/ci/nix-cache.sh proxy
-          .github/ci/nix-cache.sh configure
-
-      - name: Pre-seed the store from the cache
-        if: ${{ env.PRESEED == 'true' }}
-        run: .github/ci/nix-cache.sh preseed
-
-      - name: Build hosts and publish cache
+      - name: Merge fragments into cache-index
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          REPO=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          export NIXCACHE_REPO="$REPO"
+          export NIXCACHE_REGISTRY="ghcr.io"
+          export NIXCACHE_IMAGE="ghcr.io/${NIXCACHE_REPO}/nix-cache"
+
+          NIXCACHE_SRC=$(nix eval --raw --impure --expr '(builtins.getFlake (toString ./.)).inputs.nixcache-oci.outPath')
           source "${NIXCACHE_SRC}/lib/cache-builder.sh"
 
-          # The proxy started above is the self-substituter; upstream's helper would start a
-          # second one and re-append a nix.conf the running daemon never re-reads.
-          start_self_substituter() {
-            SELF_PROXY_PID=$(cat "${RUNNER_TEMP}/nixcache-proxy.pid" 2>/dev/null || true)
-            info "reusing cache proxy on 127.0.0.1:${NIXCACHE_PROXY_PORT:-37515} (pid ${SELF_PROXY_PID:-none})"
+          # Current shared index as the merge base: it already holds prior runs' entries.
+          oci_get_token
+          existing_manifest=$(oci_get_manifest "cache-index")
+          index_digest=$(echo "$existing_manifest" | jq -r '.layers[0].digest // empty')
+          if [[ -n "$index_digest" ]]; then
+            oci_get_blob "$index_digest" > existing-index.json || echo '{}' > existing-index.json
+          else
+            echo '{}' > existing-index.json
+          fi
+
+          python3 - <<'PYEOF'
+          import glob, json, os
+          from datetime import datetime, timezone
+
+          merged = {
+              "version": 1,
+              "repo": os.environ["NIXCACHE_REPO"],
+              "registry": os.environ["NIXCACHE_REGISTRY"],
+              "image": os.environ["NIXCACHE_IMAGE"],
+              "generated": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "public_key": "",
+              "entries": {},
+              "gc_roots": [],
           }
 
-          # Replaces the upstream auto-discovery, which would also build the two outputs this
-          # runner must not touch: `openflowlm-full` (mlir-aie/Peano toolchain, and its BERT
-          # kernels need /dev/accel* plus __noChroot) and `nixosConfigurations.default`, an
-          # alias of evo-x2 that would be built twice.
-          discover_outputs() {
-            echo ".#nixosConfigurations.evo-x2.config.system.build.toplevel"
-            echo ".#packages.x86_64-linux.switcher"
-            echo ".#packages.x86_64-linux.openflowlm"
-            echo ".#packages.x86_64-linux.libosmos"
-            if [[ "${{ inputs.with_installer_iso }}" == "true" ]]; then
-              echo "./iso#nixosConfigurations.installer-iso.config.system.build.isoImage"
-            fi
-          }
+          sources = ["existing-index.json"] + sorted(
+              glob.glob("fragments/**/cache-fragment-*.json", recursive=True)
+          )
+          for path in sources:
+              try:
+                  with open(path) as f:
+                      src = json.load(f)
+              except (OSError, json.JSONDecodeError):
+                  continue
+              merged["entries"].update(src.get("entries", {}))
+              merged["gc_roots"] = sorted(
+                  set(merged["gc_roots"]) | set(src.get("gc_roots", []))
+              )
+              merged["public_key"] = merged["public_key"] or src.get("public_key", "")
 
-          full_pipeline
-          .github/ci/nix-cache.sh status
+          with open("merged-index.json", "w") as f:
+              json.dump(merged, f, indent=2, sort_keys=True)
+          print(
+              f">>> Merged {len(sources)} index source(s): "
+              f"{len(merged['entries'])} entries, {len(merged['gc_roots'])} gc roots"
+          )
+          PYEOF
 
-      - name: Stop the cache proxy
-        if: always()
-        run: .github/ci/nix-cache.sh stop || true
+          index_digest=$(oci_push_blob "merged-index.json")
+          index_size=$(stat -c%s "merged-index.json")
+
+          echo '{}' > config.json
+          config_digest=$(oci_push_blob "config.json")
+          config_size=$(stat -c%s "config.json")
+
+          manifest=$(jq -n \
+            --arg cd "$config_digest" --argjson cs "$config_size" \
+            --arg id "$index_digest" --argjson is "$index_size" \
+            '{schemaVersion:2, mediaType:"application/vnd.oci.image.manifest.v1+json",
+              config:{mediaType:"application/vnd.oci.image.config.v1+json",digest:$cd,size:$cs},
+              layers:[{mediaType:"application/vnd.nix.cache.index.v1+json",digest:$id,size:$is}]}')
+
+          oci_push_manifest "cache-index" "$manifest"
+          echo ">>> Published merged cache-index"
