@@ -89,6 +89,16 @@ in {
       description = "ComfyUI ROCm package override. Defaults to comfyui-nix.packages.rocm.";
     };
 
+    # The package actually used: the `package` override above, or the comfyui-nix default.
+    # Exposed (internal) so the flake can alias it for the per-package CI workers — the
+    # toplevel closure carries this very derivation.
+    resolvedPackage = lib.mkOption {
+      type = lib.types.package;
+      internal = true;
+      default = comfyuiPkg;
+      description = "Resolved ComfyUI package (see `package`).";
+    };
+
     command = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;

@@ -1,9 +1,13 @@
 name: Build and Cache Hosts
 
-# Matrix builder: discover the flake refs (the evo-x2 toplevel plus every standalone
-# package except the ones a runner cannot build), build each one in its own job via
-# cache-package.yml, then merge the per-worker index fragments into the single
-# cache-index manifest the proxies serve.
+# Two-stage matrix builder:
+#   1. cache         — one job per package/engine (the flake's packages.* aliases, which
+#                      include the patched gufo/kyojin/llama-cpp/comfyui the toplevel uses)
+#   2. cache-system  — the evo-x2 toplevel (+ optional ISO), only after stage 1, so it
+#                      substitutes whatever the package workers just built and uploaded
+#                      instead of rebuilding the engines itself
+# Finally publish-index merges the per-worker index fragments into the single cache-index
+# manifest the proxies serve.
 #
 # Local-first: ./push_local.sh on the evo-x2 primes that cache with everything it built, so
 # this workflow is the delta builder and the safety net for commits that were never built
@@ -41,7 +45,8 @@ jobs:
     name: Discover flake refs
     runs-on: ubuntu-latest
     outputs:
-      matrix: ${{ steps.list.outputs.matrix }}
+      matrixPackages: ${{ steps.list.outputs.matrixPackages }}
+      matrixSystem: ${{ steps.list.outputs.matrixSystem }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -53,31 +58,50 @@ jobs:
         id: list
         run: |
           set -euo pipefail
+          # Stage 1: every standalone package (the engine aliases included), except
+          # openflowlm-full: its mlir-aie/Peano toolchain and BERT kernels need /dev/accel*
+          # plus __noChroot, which no runner has.
+          nix eval --impure --expr \
+            '(builtins.getFlake (toString ./.)).packages.x86_64-linux' \
+            --apply 'attrs: builtins.concatStringsSep "\n" (builtins.attrNames attrs)' \
+            --raw 2>/dev/null |
+            grep -v '^$' | grep -v '^openflowlm-full$' |
+            jq -R -s -c 'split("\n") | map(select(length > 0)) |
+              {include: map({name: ., ref: ".#packages.x86_64-linux." + .})}' \
+            > matrix-packages.json
+          # Stage 2: the system closures, built after the packages so they substitute.
           {
             echo '{"name":"evo-x2","ref":".#nixosConfigurations.evo-x2.config.system.build.toplevel"}'
-            # Every standalone package, except openflowlm-full: its mlir-aie/Peano toolchain
-            # and BERT kernels need /dev/accel* plus __noChroot, which no runner has.
-            nix eval --impure --expr \
-              '(builtins.getFlake (toString ./.)).packages.x86_64-linux' \
-              --apply 'attrs: builtins.concatStringsSep "\n" (builtins.attrNames attrs)' \
-              --raw 2>/dev/null |
-              grep -v '^$' | grep -v '^openflowlm-full$' |
-              while read -r pkg; do
-                printf '{"name":"%s","ref":".#packages.x86_64-linux.%s"}\n' "$pkg" "$pkg"
-              done
             if [[ "${{ inputs.with_installer_iso }}" == "true" ]]; then
               echo '{"name":"installer-iso","ref":"./iso#nixosConfigurations.installer-iso.config.system.build.isoImage"}'
             fi
-          } | jq -s -c '{include: .}' > matrix.json
-          cat matrix.json
-          echo "matrix=$(cat matrix.json)" >> "$GITHUB_OUTPUT"
+          } | jq -s -c '{include: .}' > matrix-system.json
+          cat matrix-packages.json matrix-system.json
+          echo "matrixPackages=$(cat matrix-packages.json)" >> "$GITHUB_OUTPUT"
+          echo "matrixSystem=$(cat matrix-system.json)" >> "$GITHUB_OUTPUT"
 
   cache:
     name: Cache ${{ matrix.name }}
     needs: discover
     strategy:
       fail-fast: false
-      matrix: ${{ fromJson(needs.discover.outputs.matrix) }}
+      matrix: ${{ fromJson(needs.discover.outputs.matrixPackages) }}
+    uses: ./.github/workflows/cache-package.yml
+    secrets: inherit
+    with:
+      name: ${{ matrix.name }}
+      ref: ${{ matrix.ref }}
+      preseed: ${{ inputs.preseed == true }}
+
+  cache-system:
+    name: Cache ${{ matrix.name }} (system)
+    needs: [discover, cache]
+    # Runs even when a package worker failed: the toplevel builds whatever is missing
+    # itself, it just loses the substitution shortcut for that piece.
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.discover.outputs.matrixSystem) }}
     uses: ./.github/workflows/cache-package.yml
     secrets: inherit
     with:
@@ -87,7 +111,7 @@ jobs:
 
   publish-index:
     name: Publish merged cache index
-    needs: [discover, cache]
+    needs: [discover, cache, cache-system]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
 

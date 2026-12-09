@@ -144,6 +144,19 @@
           export PATH="${pkgs.lib.makeBinPath [ pkgs.python3Packages.huggingface-hub ]}:$PATH"
           exec ${pkgs.python3}/bin/python3 ${inputs.libosmos}/tools/install/osmos_install.py "$@"
         '';
+
+        # Engine aliases for the per-package CI workers. They read the *evaluated* config
+        # options rather than the bare flake outputs on purpose: configuration.nix patches
+        # gufo (image byte budget) and kyojin (max body bytes), so the patched derivations
+        # — not the upstream ones — are what the toplevel closure carries. Building these
+        # aliases therefore warms exactly the paths the toplevel job will need.
+        gufo = self.nixosConfigurations.evo-x2.config.services.gufo.package;
+        kyojin = self.nixosConfigurations.evo-x2.config.services.kyojin.package;
+        llama-cpp = self.nixosConfigurations.evo-x2.config.services.llamacpp.package;
+        comfyui = self.nixosConfigurations.evo-x2.config.services.comfyui.resolvedPackage;
+        llama-cpp-ricursive = pkgs.callPackage ./modules/llama-cpp/packages/ricursive.nix {
+          rocmPackages = pkgs.rocmPackages.gfx1151;
+        };
       });
 
       nixosConfigurations = {
