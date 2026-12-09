@@ -16,6 +16,7 @@ on:
     branches:
       - master
       - main
+      - ci-fix-matrix # TEMP: testing; remove before merge
   workflow_dispatch:
     inputs:
       with_installer_iso:
