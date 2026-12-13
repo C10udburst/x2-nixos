@@ -1,12 +1,13 @@
 name: Garbage Collect Cache
 
 # Prunes ghcr.io/<repo>/nix-cache: everything outside the closure of the current outputs and
-# older than the retention window. Weekly rather than after every build — it builds the whole
-# closure to learn what is live, which is not something to pay for on each push.
+# older than the retention window. Runs after a successful build so stale entries don't
+# accumulate between pushes; the closure build is cheap because the cache substitutes.
 
 on:
-  schedule:
-    - cron: "17 6 * * 1"
+  workflow_run:
+    workflows: ["Build and Cache Hosts"]
+    types: [completed]
   workflow_dispatch:
     inputs:
       retention_days:
@@ -35,6 +36,8 @@ jobs:
     name: Garbage Collect Cache
     runs-on: ubuntu-latest
     timeout-minutes: 240
+    # Only prune after a green build: a failed run may have left the index half-merged.
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
 
     # Job-wide: secrets are not exported into a `run` step's environment unless mapped, and
     # both the preseed (nix-cache.sh) and the prune below need to read GHCR.

@@ -1,56 +1,37 @@
 #!/usr/bin/env bash
 #
-# Place the weights the Gufo entries of models/gpu.nix expect under /srv/models, through the
-# Hugging Face CLI.
+# Place the weights the qwen4-35b-a3b-uncensored entry of models/gpu.nix expects under
+# /srv/models, pulled from https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF
+# through the Hugging Face CLI.
 #
-# Nothing here is pinned by hand. Every repo, revision, file, size and SHA-256 is read out of
-# Gufo's own `src/models/<arch>/models.lock.json` at the revision flake.lock names - the same
-# table `gufo model install` resolves - so `nix flake update gufo` moves these downloads with
-# the engine, and a file whose bytes disagree with the lock is deleted rather than kept.
+# Nothing here is resolved at runtime. Every file, size and SHA-256 is pinned by hand to one
+# immutable revision of that repo (the REV below, whose files cannot change), so the manifest
+# below is the whole contract - a file whose bytes disagree with it is deleted rather than
+# kept. To move the pins, bump REV and refresh the table from the repo's tree API.
 #
-#   ./dl.sh --list
-#   ./dl.sh qwen4-35b-a3b                    # 36 GB: two shards + the BF16 vision projector
-#   ./dl.sh qwen4-35b-a3b --with-mtp         # + the 2 GB Q8_0 sidecar head (opt-in, slower)
-#   ./dl.sh qwen-image-2.1-turbo             # 32.5 GB Diffusers snapshot
-#   ./dl.sh all --dir /mnt/models --verify
+#   ./dl.sh                       # AD-IQ4_XS (35.4 GB) + the BF16 vision projector
+#   ./dl.sh --quant AD-Q4_K_M     # a different quant (38.6 GB), see --list
+#   ./dl.sh --with-lora           # + the 4 MB Repair LoRA the v6 quants want
+#   ./dl.sh --dry-run --verify
 #
-# Runs from anywhere: the checkout it reads pins from is $GUIFO_REPO, else this script's own
-# directory, else /etc/nixos/configuration.
-#
-# Downloads resume (hf keeps its incompletes under <dir>/.cache) and every placed file is
-# remembered in <dir>/.verified/, so a second run costs two hashes and no bytes.
+# Shard 2 is the model's PLE n-gram table (per_layer_token_embd): both shards must sit in the
+# same directory and the engine opens shard 1. Downloads resume (hf keeps its incompletes
+# under <dir>/.cache) and every placed file is remembered in <dir>/.verified/, so a second
+# run costs hashes and no bytes.
 set -euo pipefail
 
-# The checkout whose flake.lock pins Gufo, which `resolve_gufo_src` below feeds to `getFlake`.
-# Tried in order: an explicit $GUIFO_REPO, this script's own directory (the repo, once dl.sh is
-# committed there), then this host's NixOS checkout - on the evo-x2 dl.sh lives in ~, and a home
-# directory is not a flake.
-find_repo() {
-  local candidate
-  # An explicit override that is not a checkout is an error, never a silent fallback: the
-  # pins a bogus path would resolve to are not the ones asked for.
-  if [ -n "${GUIFO_REPO:-}" ] && [ ! -f "$GUIFO_REPO/flake.nix" ]; then
-    echo "dl.sh: GUIFO_REPO=$GUIFO_REPO has no flake.nix" >&2
-    return 1
-  fi
-  for candidate in "${GUIFO_REPO:-}" \
-                   "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)" \
-                   /etc/nixos/configuration; do
-    [ -n "$candidate" ] && [ -f "$candidate/flake.nix" ] && { printf '%s' "$candidate"; return 0; }
-  done
-  echo "dl.sh: no flake.nix beside this script - put it in the repo, or set GUIFO_REPO=/path/to/checkout" >&2
-  return 1
-}
+REPO="AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"
+REV="dbc6fe05b1d4f517c2a7f166f092b7ff91c844fd"
+DEST="qwen4-35b-a3b-uncensored"
+DEFAULT_QUANT="AD-IQ4_XS"
 
-ROOT_DIR="$(find_repo)" || exit 1
 MODELS_DIR="${MODELS_DIR:-/srv/models}"
-GUIFO_SRC="${GUIFO_SRC:-}"
-WITH_MTP=0
+QUANT="$DEFAULT_QUANT"
+WITH_MMPROJ=1
+WITH_LORA=0
 DRY_RUN=0
 DO_VERIFY=0
 DO_FORCE=0
-ONLY=""
-TARGETS=()
 
 usage() {
   # The banner comment above the code, verbatim minus the leading `#`.
@@ -58,12 +39,13 @@ usage() {
   cat <<'EOF'
 options:
   --dir DIR        models root (default /srv/models, or $MODELS_DIR)
-  --with-mtp       also place the separate MTP head a registry entry does not load
-  --only SUBSTR    restrict to files whose path contains SUBSTR (smoke-test one file)
+  --quant NAME     pick a quant; default AD-IQ4_XS (see --list for the eight)
+  --no-mmproj      skip the BF16 vision projector (text-only placement)
+  --with-lora      also place the rank-8 Repair LoRA the v6 quants pair with
   --verify         re-hash what is already on disk instead of trusting .verified/
   --force          re-download even a file that verified before
   --dry-run        print the plan (repo, revision, path, size) and fetch nothing
-  --list           list the models this script can place
+  --list           list the quants and their weights
   -h, --help       this text
 EOF
 }
@@ -82,14 +64,18 @@ while [ $# -gt 0 ]; do
       MODELS_DIR="$2"
       shift 2
       ;;
-    --with-mtp)
-      WITH_MTP=1
+    --quant)
+      [ $# -ge 2 ] || die "--quant wants a quant name"
+      QUANT="$2"
+      shift 2
+      ;;
+    --no-mmproj)
+      WITH_MMPROJ=0
       shift
       ;;
-    --only)
-      [ $# -ge 2 ] || die "--only wants a substring"
-      ONLY="$2"
-      shift 2
+    --with-lora)
+      WITH_LORA=1
+      shift
       ;;
     --verify)
       DO_VERIFY=1
@@ -105,8 +91,16 @@ while [ $# -gt 0 ]; do
       ;;
     --list)
       cat <<'EOF'
-qwen4-35b-a3b          UD-Q4_K_XL (2 shards) + mmproj-BF16  -> qwen4-35b-a3b/         gufo-qwen4-35b-a3b.service
-qwen-image-2.1-turbo   Diffusers snapshot (27 files)       -> qwen-image-2.1-turbo/  gufo-qwen-image-2.1-turbo.service
+quant        weights        note
+AD-IQ2_XXS   21.6 GiB       smallest; shard 2 is the shared PLE table
+AD-IQ2_XS    22.6 GiB       shard 2 is the shared PLE table
+AD-IQ3_S     28.9 GiB       shard 2 is the shared PLE table
+AD-IQ4_XS    33.0 GiB       default: 0/20 refusals, closest to the stock entry's size
+AD-Q4_K_M    35.9 GiB
+AD-Q5_K_M    40.7 GiB
+AD-Q6_K      50.4 GiB       shard 2 is the shared PLE table (with Q8_0)
+Q8_0         55.9 GiB       shard 2 is the shared PLE table (with AD-Q6_K)
+plus mmproj-Qwen4-35B-A3B-BF16.gguf (0.84 GiB, vision) and the 4 MB Repair LoRA.
 EOF
       exit 0
       ;;
@@ -114,80 +108,63 @@ EOF
       usage
       exit 0
       ;;
-    all)
-      TARGETS+=(qwen4-35b-a3b qwen-image-2.1-turbo)
-      shift
-      ;;
-    -*) die "unknown option: $1 (try --help)" ;;
-    *)
-      TARGETS+=("$1")
-      shift
-      ;;
-    esac
+    *) die "unknown argument: $1 (this script places one model; try --help)" ;;
+  esac
 done
 
-[ ${#TARGETS[@]} -gt 0 ] || {
-  usage
-  exit 1
+# One row per file: path, bytes, sha256 - the manifest for the chosen quant plus the extras
+# asked for. Sizes and hashes are the repo's at $REV (x-linked-etag / x-linked-size).
+shard1_of() {
+  case "$1" in
+    AD-IQ2_XXS) printf '11619170592\t826c0e808837462bef133e96af5e3d32d36ad73d2b55aa73287af796e2ae1597' ;;
+    AD-IQ2_XS) printf '12709689632\tea8aebb0039f5473b6c36191a45b71465df6c14935201aea24a77a38cac508ba' ;;
+    AD-IQ3_S) printf '19568091424\t62aff77b4b3e26b23c6e1e50c3e9eb6f185585a4b9d5f2361789377de966d0dc' ;;
+    AD-IQ4_XS) printf '22629933344\t75b95aff33b71cbe5d90eb971aa3e98864f77eb46bb27321ff096f10f5f51135' ;;
+    AD-Q4_K_M) printf '24496398624\t0348b2cef11d8364a3c24da4ff85bcedda56e1d2bf32a8c6920f3045b107eb82' ;;
+    AD-Q5_K_M) printf '28292243744\t59f5ab174851114b90f556ecd40520cbaa04dd2053b5c89bf5bdc78f9cff57bc' ;;
+    AD-Q6_K) printf '32381690144\t1567876b00be7705c993669d9df6244cf72d26de0f6803975e30d577c119768b' ;;
+    Q8_0) printf '38232744224\t66e3792b6bfccd284bc29cf8d59f436e01962caef4c3bb77940f2a4e09c14e98' ;;
+    *) return 1 ;;
+  esac
 }
 
-command -v python3 >/dev/null 2>&1 || die "python3 is needed to read Gufo's models.lock.json"
-
-# The registry id -> (lock file, lock key, destination directory, file groups) table. Groups
-# are the sections of the lock entry; `mtp` is only pulled when --with-mtp asks for it.
-spec_for() {
+# Shard 2 carries the PLE n-gram table; three builds share one byte-identical file each.
+shard2_of() {
   case "$1" in
-    qwen4-35b-a3b)
-      printf '%s\n' "qwen4_35b_a3b|qwen4-35b-a3b-q4|qwen4-35b-a3b|weights,mmproj|mtp"
+    AD-IQ2_XXS | AD-IQ2_XS | AD-IQ3_S)
+      printf '11520258240\t49b857ad091ade192fedea77effbb613853803ec78cfef2a021d0502106ad089'
       ;;
-    qwen-image-2.1-turbo)
-      printf '%s\n' "qwen_image_21|qwen-image-2.1|qwen-image-2.1-turbo|weights|"
+    AD-IQ4_XS)
+      printf '12800286912\te9fc67c0527a3c4f3e38f58da39378a276bd32f9b4583968964c75e45ac0b1f4'
+      ;;
+    AD-Q4_K_M)
+      printf '14080315584\t4efe6316660dd33f098820555c7f94b5c4d8c895421185b228314be08c8fd651'
+      ;;
+    AD-Q5_K_M)
+      printf '15360344256\t936673997e4764f046df6db5b59875c26b2b7cd0dfeb4e369458b02bb9c2f25e'
+      ;;
+    AD-Q6_K | Q8_0)
+      printf '21760487616\t537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e'
       ;;
     *) return 1 ;;
   esac
 }
 
-# Gufo's source tree at the locked revision: an explicit $GUIFO_SRC, else whatever this flake
-# locks. `getFlake` reads the inputs straight out of flake.lock and hands back the store path,
-# so this is an eval, not a build.
-resolve_gufo_src() {
-  [ -z "$GUIFO_SRC" ] || {
-    printf '%s' "$GUIFO_SRC"
-    return
-  }
-  local out
-  out=$(GUIFO_REPO="$ROOT_DIR" nix eval --raw --impure \
-    --extra-experimental-features 'nix-command flakes' \
-    --expr '(builtins.getFlake (toString (builtins.getEnv "GUIFO_REPO"))).inputs.gufo.outPath' 2>/dev/null) ||
-    die "could not resolve the locked gufo input; run this from the repo root or set GUIFO_SRC=/path/to/gufo"
-  printf '%s' "$out"
+manifest() {
+  local q="$1" s1 s2
+  s1="$(shard1_of "$q")" || die "unknown quant '$q' (see --list)"
+  s2="$(shard2_of "$q")"
+  printf 'Qwen4-35B-A3B-Uncensored-%s-00001-of-00002.gguf\t%s\n' "$q" "$s1"
+  printf 'Qwen4-35B-A3B-Uncensored-%s-00002-of-00002.gguf\t%s\n' "$q" "$s2"
+  if [ "$WITH_MMPROJ" = 1 ]; then
+    printf 'mmproj-Qwen4-35B-A3B-BF16.gguf\t902822048\t50f12922161be273b5c369663863f9e6f9d64023eaabc367905154fa5a8a7ae1\n'
+  fi
+  if [ "$WITH_LORA" = 1 ]; then
+    printf 'Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf\t4006208\t3b7dcd443e382f838a2e39a8a20d499bee2adf2f1095d1e99e263975618fb1ae\n'
+  fi
 }
 
-GUIFO_SRC="$(resolve_gufo_src)"
-[ -d "$GUIFO_SRC/src/models" ] || die "$GUIFO_SRC is not a Gufo source tree (no src/models)"
-log "Gufo pins: ${GUIFO_SRC##*/}"
-
-# One row per file the lock pins: repo, revision, path, bytes, sha256, group.
-lock_rows() {
-  python3 - "$@" <<'PY'
-import json, sys
-
-lock_path, key, groups = sys.argv[1], sys.argv[2], sys.argv[3].split(",")
-with open(lock_path) as fh:
-    entry = json.load(fh)["models"][key]
-for group in groups:
-    if group not in entry:
-        sys.exit(f"{lock_path}: model {key} has no '{group}' section")
-    source = entry[group]["source"]
-    if source.get("type", "hf") != "hf":
-        sys.exit(f"{lock_path}: {group} is not an hf source")
-    for f in entry[group]["files"]:
-        print("\t".join([source["hf"], source["revision"], f["path"],
-                         str(f["size"]), f["sha256"], group]))
-PY
-}
-
-# The hf CLI of huggingface-hub (1.x). `huggingface-cli` is the older spellings of the same
+# The hf CLI of huggingface-hub (1.x). `huggingface-cli` is the older spelling of the same
 # command; with neither on PATH, run the nixpkgs one so this still works on a bare NixOS host.
 hf_cmd() {
   if [ -n "${HF_BIN:-}" ]; then
@@ -220,75 +197,65 @@ already_placed() {
   [ -f "$marker" ] && [ "$(cat "$marker")" = "$want" ]
 }
 
-HF=()
-for target in "${TARGETS[@]}"; do
-  spec="$(spec_for "$target")" || die "unknown model '$target' (see --list)"
-  IFS='|' read -r lock_dir lock_key dest_prefix groups optional_groups <<<"$spec"
-  lock_file="$GUIFO_SRC/src/models/$lock_dir/models.lock.json"
-  [ -f "$lock_file" ] || die "missing $lock_file"
+shard1_of "$QUANT" >/dev/null 2>&1 || shard2_of "$QUANT" >/dev/null 2>&1 ||
+  die "unknown quant '$QUANT' (see --list)"
 
-  [ "$DRY_RUN" = 1 ] || {
-    mkdir -p "$MODELS_DIR/$dest_prefix" 2>/dev/null ||
-      die "$MODELS_DIR is not writable by $(id -un); re-run as root (sudo ./dl.sh $target)"
-  }
-  mkdir -p "$MODELS_DIR/.verified/$dest_prefix" 2>/dev/null || true
+log "$REPO @ ${REV:0:12} (quant $QUANT)"
 
-  want_groups="$groups"
-  if [ "$WITH_MTP" = 1 ] && [ -n "$optional_groups" ]; then
-    want_groups="$groups,$optional_groups"
+[ "$DRY_RUN" = 1 ] || {
+  mkdir -p "$MODELS_DIR/$DEST" 2>/dev/null ||
+    die "$MODELS_DIR is not writable by $(id -un); re-run as root (sudo ./dl.sh)"
+}
+mkdir -p "$MODELS_DIR/.verified/$DEST" 2>/dev/null || true
+
+# Pass 1: what is actually missing, and what it weighs.
+planned=0
+planned_bytes=0
+while IFS=$'\t' read -r path size sha; do
+  [ -n "$path" ] || continue
+  marker="$MODELS_DIR/.verified/$DEST/$path.sha256"
+  if [ "$DO_FORCE" != 1 ] &&
+    already_placed "$MODELS_DIR/$DEST/$path" "$size" "$sha" "$marker"; then
+    printf '  cached  %13s  %s\n' "$size" "$path"
+    continue
   fi
+  printf '  fetch   %13s  %s@%s %s\n' "$size" "$REPO" "${REV:0:12}" "$path"
+  planned=$((planned + 1))
+  planned_bytes=$((planned_bytes + size))
+done < <(manifest "$QUANT")
 
-  # Pass 1: what is actually missing, and what it weighs.
-  planned=0
-  planned_bytes=0
-  while IFS=$'\t' read -r repo rev path size sha group; do
-    [ -n "$repo" ] || continue
-    [ -z "$ONLY" ] || [[ "$path" == *"$ONLY"* ]] || continue
-    marker="$MODELS_DIR/.verified/$dest_prefix/$path.sha256"
-    if [ "$DO_FORCE" != 1 ] &&
-      already_placed "$MODELS_DIR/$dest_prefix/$path" "$size" "$sha" "$marker"; then
-      printf '  cached  %13s  %s\n' "$size" "$path"
-      continue
-    fi
-    printf '  fetch   %13s  %s@%s %s\n' "$size" "$repo" "${rev:0:12}" "$path"
-    planned=$((planned + 1))
-    planned_bytes=$((planned_bytes + size))
-  done < <(lock_rows "$lock_file" "$lock_key" "$want_groups")
+log "$planned file(s), $((planned_bytes / 1024 / 1024 / 1024)) GiB to fetch"
+if [ "$DRY_RUN" = 1 ]; then exit 0; fi
 
-  log "$target: $planned file(s), $((planned_bytes / 1024 / 1024 / 1024)) GiB to fetch"
-  if [ "$DRY_RUN" = 1 ]; then continue; fi
+if [ "$planned" -gt 0 ]; then
+  avail=$(df -B1 --output=avail "$MODELS_DIR" | tail -n 1 | tr -d ' ')
+  [ "$avail" -gt "$planned_bytes" ] ||
+    die "$MODELS_DIR holds $((avail / 1024 / 1024 / 1024)) GiB free, this quant needs $((planned_bytes / 1024 / 1024 / 1024)) GiB"
+  read -r -a HF < <(hf_cmd)
+fi
 
-  if [ "$planned" -gt 0 ]; then
-    avail=$(df -B1 --output=avail "$MODELS_DIR" | tail -n 1 | tr -d ' ')
-    [ "$avail" -gt "$planned_bytes" ] ||
-      die "$MODELS_DIR holds $((avail / 1024 / 1024 / 1024)) GiB free, $target needs $((planned_bytes / 1024 / 1024 / 1024)) GiB"
-    [ ${#HF[@]} -gt 0 ] || read -r -a HF < <(hf_cmd)
+# Pass 2: fetch, then hold every byte against the manifest before it is marked good.
+while IFS=$'\t' read -r path size sha; do
+  [ -n "$path" ] || continue
+  file="$MODELS_DIR/$DEST/$path"
+  marker="$MODELS_DIR/.verified/$DEST/$path.sha256"
+  if [ "$DO_FORCE" != 1 ] && already_placed "$file" "$size" "$sha" "$marker"; then continue; fi
+  mkdir -p "$(dirname "$file")" "$(dirname "$marker")"
+  log "hf download $REPO $path"
+  "${HF[@]}" download "$REPO" "$path" --revision "$REV" --local-dir "$MODELS_DIR/$DEST"
+  [ -f "$file" ] || die "$REPO/$path did not land at $file"
+  got="$(sha_of "$file")"
+  if [ "$got" != "$sha" ] || [ "$(stat -c %s "$file")" != "$size" ]; then
+    rm -f "$file" "$marker"
+    die "$path is $got, the manifest wants $sha - deleted, fix the pin or re-run"
   fi
+  printf '%s\n' "$sha" >"$marker"
+done < <(manifest "$QUANT")
 
-  # Pass 2: fetch, then hold every byte against the lock before it is marked good.
-  while IFS=$'\t' read -r repo rev path size sha group; do
-    [ -n "$repo" ] || continue
-    [ -z "$ONLY" ] || [[ "$path" == *"$ONLY"* ]] || continue
-    file="$MODELS_DIR/$dest_prefix/$path"
-    marker="$MODELS_DIR/.verified/$dest_prefix/$path.sha256"
-    if [ "$DO_FORCE" != 1 ] && already_placed "$file" "$size" "$sha" "$marker"; then continue; fi
-    mkdir -p "$(dirname "$file")" "$(dirname "$marker")"
-    log "hf download $repo $path"
-    "${HF[@]}" download "$repo" "$path" --revision "$rev" --local-dir "$MODELS_DIR/$dest_prefix"
-    [ -f "$file" ] || die "$repo/$path did not land at $file"
-    got="$(sha_of "$file")"
-    if [ "$got" != "$sha" ] || [ "$(stat -c %s "$file")" != "$size" ]; then
-      rm -f "$file" "$marker"
-      die "$path is $got, the lock wants $sha - deleted, fix the pin or re-run"
-    fi
-    printf '%s\n' "$sha" >"$marker"
-  done < <(lock_rows "$lock_file" "$lock_key" "$want_groups")
+# Root-placed weights would otherwise stay root-owned in a tree the engine user writes to.
+if [ "$(id -u)" = 0 ] && [ -d "$MODELS_DIR/$DEST" ]; then
+  chown -R gufo:gufo "$MODELS_DIR/$DEST" 2>/dev/null || true
+fi
 
-  # Root-placed weights would otherwise stay root-owned in a tree the engine user writes to.
-  if [ "$(id -u)" = 0 ] && [ -d "$MODELS_DIR/$dest_prefix" ]; then
-    chown -R gufo:gufo "$MODELS_DIR/$dest_prefix" 2>/dev/null || true
-  fi
-
-  log "$target placed under $MODELS_DIR/$dest_prefix"
-  log "start it with: systemctl start gufo-$target.service"
-done
+log "weights placed under $MODELS_DIR/$DEST"
+log "start it with: systemctl start gufo-qwen4-35b-a3b-uncensored.service"

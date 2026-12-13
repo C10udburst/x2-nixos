@@ -58,6 +58,22 @@
       sessions = 4;
     };
 
+    # Qwen4 35B-A3B Uncensored (AtomicChat v6): the same qwen4exp weights with the refusals
+    #     abliterated out at quantization time, so this is its own 35.4 GB AD-IQ4_XS pack
+    #     under qwen4-35b-a3b-uncensored/ - ./dl.sh places it at the repo revision it pins.
+    #     The MTP head still ships inside the weights at blk.40 (verified against the pinned
+    #     shard), so `--speculative mtp` needs no sidecar exactly as on the stock entry, and
+    #     the BF16 projector from the base release keeps vision alive.
+    "qwen4-35b-a3b-uncensored" = mkGufo {
+      modelId = "qwen4-35b-a3b-uncensored";
+      description = "Qwen4 35B-A3B Uncensored AD-IQ4_XS with built-in MTP speculative decoding & vision";
+      modelPath = "qwen4-35b-a3b-uncensored"; # two shards; the launcher takes the first
+      mmprojPath = "qwen4-35b-a3b-uncensored/mmproj-Qwen4-35B-A3B-BF16.gguf";
+      speculative = "mtp";
+      context = 524288;
+      sessions = 4;
+    };
+
     # Multimodal OCR: GLM-OCR 0.9B
     "glm-ocr" = mkLlamaCpp {
       modelId = "glm-ocr";

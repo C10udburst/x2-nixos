@@ -1,7 +1,9 @@
 name: Update Flake Inputs
 
-# Manual `nix flake update` + commit back to master. The push
-# then triggers Build and Cache Hosts, which rebuilds from the new lock.
+# Manual `nix flake update` + commit back to master. The commit uses the
+# default GITHUB_TOKEN, whose pushes never fire `push` events, so
+# Build and Cache Hosts picks this workflow up via its `workflow_run` hook
+# instead and rebuilds from the new lock.
 #
 # Note: the `openflowlm` input is pinned as an archive URL with the rev baked
 # in, so `nix flake update` cannot move it - bump that rev by hand in flake.nix

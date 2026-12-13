@@ -30,6 +30,11 @@ on:
         description: "Pull the paths already in the GHCR cache into the runner store first"
         type: boolean
         default: false
+  # updates.yml commits with the default GITHUB_TOKEN, whose pushes never fire
+  # `push` events - this hook is what makes a flake update actually build.
+  workflow_run:
+    workflows: ["Update Flake Inputs"]
+    types: [completed]
 
 permissions:
   contents: read
@@ -43,6 +48,7 @@ jobs:
   discover:
     name: Discover flake refs
     runs-on: ubuntu-latest
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
     outputs:
       matrixPackages: ${{ steps.list.outputs.matrixPackages }}
       matrixSystem: ${{ steps.list.outputs.matrixSystem }}
