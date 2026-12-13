@@ -58,17 +58,19 @@
       sessions = 4;
     };
 
-    # Qwen4 35B-A3B Uncensored (AtomicChat v6): the same qwen4exp weights with the refusals
-    #     abliterated out at quantization time, so this is its own 35.4 GB AD-IQ4_XS pack
-    #     under qwen4-35b-a3b-uncensored/ - ./dl.sh places it at the repo revision it pins.
-    #     The MTP head still ships inside the weights at blk.40 (verified against the pinned
-    #     shard), so `--speculative mtp` needs no sidecar exactly as on the stock entry, and
-    #     the BF16 projector from the base release keeps vision alive.
+    # Qwen4 35B-A3B abliterated (SC117): a tensor transplant of the official unsloth UD
+    #     quants - 78 residual-stream writers abliterated, everything else byte-identical -
+    #     placed under qwen4-35b-a3b-uncensored/ by ./dl.sh at the repo revision it pins.
+    #     UD-Q4_K_XL is the exact quant of the stock entry, and the 2026-12-07 official MTP
+    #     weight sync grafts blk.40.* into shard 1 (verified against the pinned shard), so
+    #     `--speculative mtp` needs no sidecar exactly as on the stock entry; the repo's
+    #     mtp_patch/ files are redundant. IQ quants do not load at all: Gufo's qwen4exp
+    #     probe only binds Q4_K/Q5_K/Q6_K/Q5_1/Q8_0 experts.
     "qwen4-35b-a3b-uncensored" = mkGufo {
       modelId = "qwen4-35b-a3b-uncensored";
-      description = "Qwen4 35B-A3B Uncensored AD-IQ4_XS with built-in MTP speculative decoding & vision";
-      modelPath = "qwen4-35b-a3b-uncensored"; # two shards; the launcher takes the first
-      mmprojPath = "qwen4-35b-a3b-uncensored/mmproj-Qwen4-35B-A3B-BF16.gguf";
+      description = "Qwen4 35B-A3B Abliterated UD-Q4_K_XL with built-in MTP speculative decoding & vision";
+      modelPath = "qwen4-35b-a3b-uncensored/UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf"; # two shards; the launcher takes this one
+      mmprojPath = "qwen4-35b-a3b-uncensored/mmproj-BF16.gguf";
       speculative = "mtp";
       context = 524288;
       sessions = 4;

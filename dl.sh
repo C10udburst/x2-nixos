@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Place the weights the qwen4-35b-a3b-uncensored entry of models/gpu.nix expects under
-# /srv/models, pulled from https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF
+# /srv/models, pulled from https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF
 # through the Hugging Face CLI.
 #
 # Nothing here is resolved at runtime. Every file, size and SHA-256 is pinned by hand to one
@@ -9,21 +9,24 @@
 # below is the whole contract - a file whose bytes disagree with it is deleted rather than
 # kept. To move the pins, bump REV and refresh the table from the repo's tree API.
 #
-#   ./dl.sh                       # AD-IQ4_XS (35.4 GB) + the BF16 vision projector
-#   ./dl.sh --quant AD-Q4_K_M     # a different quant (38.6 GB), see --list
-#   ./dl.sh --with-lora           # + the 4 MB Repair LoRA the v6 quants want
+#   ./dl.sh                       # UD-Q4_K_XL (33.7 GiB) + the BF16 vision projector
+#   ./dl.sh --quant UD-Q5_K_XL    # a different quant (see --list)
+#   ./dl.sh --with-lora           # + the 66 MB rank-2 abliteration LoRA
 #   ./dl.sh --dry-run --verify
 #
+# SC117's UD quants are tensor transplants of the official unsloth/Qwen4-35B-A3B-GGUF: the
+# MTP head (blk.40.*) is synced inside shard 1 (2026-12-07 official MTP weight sync), so
+# --speculative mtp needs no sidecar and the repo's mtp_patch/ files are not needed here.
 # Shard 2 is the model's PLE n-gram table (per_layer_token_embd): both shards must sit in the
 # same directory and the engine opens shard 1. Downloads resume (hf keeps its incompletes
 # under <dir>/.cache) and every placed file is remembered in <dir>/.verified/, so a second
 # run costs hashes and no bytes.
 set -euo pipefail
 
-REPO="AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"
-REV="dbc6fe05b1d4f517c2a7f166f092b7ff91c844fd"
+REPO="SC117/Qwen4-35B-A3B-abliterated-UD-GGUF"
+REV="4506910f25535c114bb2139213518677e6c1335e"
 DEST="qwen4-35b-a3b-uncensored"
-DEFAULT_QUANT="AD-IQ4_XS"
+DEFAULT_QUANT="UD-Q4_K_XL"
 
 MODELS_DIR="${MODELS_DIR:-/srv/models}"
 QUANT="$DEFAULT_QUANT"
@@ -39,9 +42,9 @@ usage() {
   cat <<'EOF'
 options:
   --dir DIR        models root (default /srv/models, or $MODELS_DIR)
-  --quant NAME     pick a quant; default AD-IQ4_XS (see --list for the eight)
+  --quant NAME     pick a quant; default UD-Q4_K_XL (see --list for the nine)
   --no-mmproj      skip the BF16 vision projector (text-only placement)
-  --with-lora      also place the rank-8 Repair LoRA the v6 quants pair with
+  --with-lora      also place the rank-2 abliteration LoRA
   --verify         re-hash what is already on disk instead of trusting .verified/
   --force          re-download even a file that verified before
   --dry-run        print the plan (repo, revision, path, size) and fetch nothing
@@ -91,16 +94,19 @@ while [ $# -gt 0 ]; do
       ;;
     --list)
       cat <<'EOF'
-quant        weights        note
-AD-IQ2_XXS   21.6 GiB       smallest; shard 2 is the shared PLE table
-AD-IQ2_XS    22.6 GiB       shard 2 is the shared PLE table
-AD-IQ3_S     28.9 GiB       shard 2 is the shared PLE table
-AD-IQ4_XS    33.0 GiB       default: 0/20 refusals, closest to the stock entry's size
-AD-Q4_K_M    35.9 GiB
-AD-Q5_K_M    40.7 GiB
-AD-Q6_K      50.4 GiB       shard 2 is the shared PLE table (with Q8_0)
-Q8_0         55.9 GiB       shard 2 is the shared PLE table (with AD-Q6_K)
-plus mmproj-Qwen4-35B-A3B-BF16.gguf (0.84 GiB, vision) and the 4 MB Repair LoRA.
+quant        shard 1      shard 2      note
+UD-IQ2_XS    12.1 GiB     10.7 GiB     IQ expert - does NOT load under Gufo
+UD-IQ4_XS    19.1 GiB     10.7 GiB     IQ expert - does NOT load under Gufo
+UD-Q2_K_XL   15.1 GiB     10.7 GiB
+UD-Q3_K_XL   18.0 GiB     10.7 GiB
+UD-Q4_K_M    22.0 GiB     10.7 GiB
+UD-Q4_K_XL   23.0 GiB     10.7 GiB     default: same quant as the stock entry
+UD-Q5_K_XL   25.9 GiB     14.3 GiB
+UD-Q6_K_XL   28.4 GiB     20.3 GiB
+UD-Q8_K_XL   37.7 GiB     20.3 GiB
+plus mmproj-BF16.gguf (0.84 GiB, vision) and the 66 MB rank-2 LoRA.
+IQ experts are refused by Gufo's qwen4exp probe, which binds only
+Q4_K/Q5_K/Q6_K/Q5_1/Q8_0 expert tensors - every UD-K quant above loads.
 EOF
       exit 0
       ;;
@@ -113,37 +119,32 @@ EOF
 done
 
 # One row per file: path, bytes, sha256 - the manifest for the chosen quant plus the extras
-# asked for. Sizes and hashes are the repo's at $REV (x-linked-etag / x-linked-size).
+# asked for. Sizes and hashes are the repo's at $REV (lfs oid / lfs size).
 shard1_of() {
   case "$1" in
-    AD-IQ2_XXS) printf '11619170592\t826c0e808837462bef133e96af5e3d32d36ad73d2b55aa73287af796e2ae1597' ;;
-    AD-IQ2_XS) printf '12709689632\tea8aebb0039f5473b6c36191a45b71465df6c14935201aea24a77a38cac508ba' ;;
-    AD-IQ3_S) printf '19568091424\t62aff77b4b3e26b23c6e1e50c3e9eb6f185585a4b9d5f2361789377de966d0dc' ;;
-    AD-IQ4_XS) printf '22629933344\t75b95aff33b71cbe5d90eb971aa3e98864f77eb46bb27321ff096f10f5f51135' ;;
-    AD-Q4_K_M) printf '24496398624\t0348b2cef11d8364a3c24da4ff85bcedda56e1d2bf32a8c6920f3045b107eb82' ;;
-    AD-Q5_K_M) printf '28292243744\t59f5ab174851114b90f556ecd40520cbaa04dd2053b5c89bf5bdc78f9cff57bc' ;;
-    AD-Q6_K) printf '32381690144\t1567876b00be7705c993669d9df6244cf72d26de0f6803975e30d577c119768b' ;;
-    Q8_0) printf '38232744224\t66e3792b6bfccd284bc29cf8d59f436e01962caef4c3bb77940f2a4e09c14e98' ;;
+    UD-IQ2_XS) printf '12954108000\te26fdebdf2c17325c33a98760aabfa2f3f5e4ebcca2097b8b9c89f03ff2e4839' ;;
+    UD-IQ4_XS) printf '20516282464\t7cfc30e5159a67346061c2084cf4e65f068b2b0ad17c12f255903767acdf317f' ;;
+    UD-Q2_K_XL) printf '16161538144\td0ddbf1635bbb9fc23172aeb1d9782d3634bab620a6869268a13f3fe01218339' ;;
+    UD-Q3_K_XL) printf '19360743520\t4abe69b9844d2e5ec4f1eb91af014cf32d789277d19cc67126c8b149ce5bc9e7' ;;
+    UD-Q4_K_M) printf '23664328800\t93808e18f16e4b34ed3a40d016f1eaa4464e520ccc4b247cba1d842d71137f4a' ;;
+    UD-Q4_K_XL) printf '24719106144\ta61b69570bf33ed81ba1b6c43e634df5c3c89bcb9ac954b3b2c5f81b2060eb7d' ;;
+    UD-Q5_K_XL) printf '27838636640\t2b7f55d6115eb64d3fefa73ff98a590feb1f52ea37ca2d0fb2fd1c43028e91f5' ;;
+    UD-Q6_K_XL) printf '30450999392\t220d5281bcbc33e5efdd568163f38e7e36bae3bbd2cc59803ddc5b35bdef3f66' ;;
+    UD-Q8_K_XL) printf '40530169952\t547cc05a95fef0ba62db3e4fb516025509f27e09ee9f6f86fd031a3841ecd967' ;;
     *) return 1 ;;
   esac
 }
 
-# Shard 2 carries the PLE n-gram table; three builds share one byte-identical file each.
+# Shard 2 carries the PLE n-gram table; six builds share one byte-identical file each.
 shard2_of() {
   case "$1" in
-    AD-IQ2_XXS | AD-IQ2_XS | AD-IQ3_S)
-      printf '11520258240\t49b857ad091ade192fedea77effbb613853803ec78cfef2a021d0502106ad089'
+    UD-IQ2_XS | UD-IQ4_XS | UD-Q2_K_XL | UD-Q3_K_XL | UD-Q4_K_M | UD-Q4_K_XL)
+      printf '11520258240\t419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4'
       ;;
-    AD-IQ4_XS)
-      printf '12800286912\te9fc67c0527a3c4f3e38f58da39378a276bd32f9b4583968964c75e45ac0b1f4'
-      ;;
-    AD-Q4_K_M)
-      printf '14080315584\t4efe6316660dd33f098820555c7f94b5c4d8c895421185b228314be08c8fd651'
-      ;;
-    AD-Q5_K_M)
+    UD-Q5_K_XL)
       printf '15360344256\t936673997e4764f046df6db5b59875c26b2b7cd0dfeb4e369458b02bb9c2f25e'
       ;;
-    AD-Q6_K | Q8_0)
+    UD-Q6_K_XL | UD-Q8_K_XL)
       printf '21760487616\t537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e'
       ;;
     *) return 1 ;;
@@ -154,13 +155,13 @@ manifest() {
   local q="$1" s1 s2
   s1="$(shard1_of "$q")" || die "unknown quant '$q' (see --list)"
   s2="$(shard2_of "$q")"
-  printf 'Qwen4-35B-A3B-Uncensored-%s-00001-of-00002.gguf\t%s\n' "$q" "$s1"
-  printf 'Qwen4-35B-A3B-Uncensored-%s-00002-of-00002.gguf\t%s\n' "$q" "$s2"
+  printf '%s/Qwen4-35B-A3B-abliterated-%s-00001-of-00002.gguf\t%s\n' "$q" "$q" "$s1"
+  printf '%s/Qwen4-35B-A3B-abliterated-%s-00002-of-00002.gguf\t%s\n' "$q" "$q" "$s2"
   if [ "$WITH_MMPROJ" = 1 ]; then
-    printf 'mmproj-Qwen4-35B-A3B-BF16.gguf\t902822048\t50f12922161be273b5c369663863f9e6f9d64023eaabc367905154fa5a8a7ae1\n'
+    printf 'mmproj-BF16.gguf\t902822144\tdb3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e\n'
   fi
   if [ "$WITH_LORA" = 1 ]; then
-    printf 'Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf\t4006208\t3b7dcd443e382f838a2e39a8a20d499bee2adf2f1095d1e99e263975618fb1ae\n'
+    printf 'Qwen4-35B-A3B-abliterated-P3-LoRA-r2-F16.gguf\t69074656\tbd882a4729b672d2e96becee21d554a4661d319ae9b67c38b823aabf60af2281\n'
   fi
 }
 
